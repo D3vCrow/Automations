@@ -9,7 +9,9 @@ Claude Code meters usage against a rolling 5-hour window (and a weekly cap).
 When the official rate-limit feed is unavailable (see the ``rate_limits`` JSON
 that Claude Code pipes to a ``statusLine`` command — Pro/Max only, and only
 after at least one response), the monitor falls back to *estimating* the
-current window from the local session logs. This module is that estimator.
+current window from the local session logs. This module is that estimator,
+and it also derives burn-rate (tokens/minute) and projects when the active
+window will exhaust its budget.
 
 It re-implements the public "session blocks" algorithm popularised by ccusage
 (MIT): the first entry opens a block whose start is floored to the UTC hour; a
@@ -166,6 +168,113 @@ def active_block(
         if block.is_active(now):
             return block
     return None
+
+
+# --------------------------------------------------------------------------- #
+# Burn-rate analytics
+# --------------------------------------------------------------------------- #
+@dataclass
+class BurnRate:
+    """Consumption velocity for the active 5-hour window.
+
+    Attributes:
+        tokens_per_minute: Smoothed token rate over the trailing hour.
+        cost_per_hour: Smoothed USD spend rate.
+        projected_total: Estimated tokens by the active window's reset, or
+            None when no window is active.
+        minutes_to_limit: Minutes until ``limit`` is reached at the current
+            rate. None when no limit is given or the rate is zero; 0.0 when the
+            limit is already exceeded.
+        active: The active :class:`UsageBlock`, or None.
+    """
+
+    tokens_per_minute: float
+    cost_per_hour: float
+    projected_total: Optional[int]
+    minutes_to_limit: Optional[float]
+    active: Optional[UsageBlock]
+
+
+def hourly_burn_rate(
+    blocks: Iterable[UsageBlock], now: Optional[datetime] = None
+) -> tuple[float, float]:
+    """Smoothed ``(tokens_per_minute, cost_per_minute)`` over the trailing hour.
+
+    Each (non-gap) block's totals are spread evenly across its active span, and
+    the portion overlapping the last 60 minutes is counted — time-weighted
+    proration, no exponential smoothing, matching the community real-time
+    monitors.
+
+    Args:
+        blocks: Blocks from :func:`identify_blocks`.
+        now: Reference time (timezone-aware). Defaults to current UTC.
+
+    Returns:
+        ``(tokens_per_minute, cost_per_minute)``; both 0.0 when there was no
+        activity in the trailing hour.
+    """
+    now = now or datetime.now(timezone.utc)
+    window_start = now - timedelta(hours=1)
+    tokens = 0.0
+    cost = 0.0
+    for block in blocks:
+        if block.is_gap:
+            continue
+        span_end = min(block.last_activity, now)
+        overlap_start = max(block.start, window_start)
+        overlap_end = min(span_end, now)
+        if overlap_end <= overlap_start:
+            continue
+        span_minutes = (span_end - block.start).total_seconds() / 60.0
+        if span_minutes <= 0:
+            continue
+        fraction = ((overlap_end - overlap_start).total_seconds() / 60.0) / span_minutes
+        tokens += block.total_tokens * fraction
+        cost += block.total_cost * fraction
+    return tokens / 60.0, cost / 60.0
+
+
+def compute_burn_rate(
+    blocks: Iterable[UsageBlock],
+    now: Optional[datetime] = None,
+    limit: Optional[int] = None,
+) -> BurnRate:
+    """Bundle burn-rate, projection, and time-to-limit for the active window.
+
+    Args:
+        blocks: Blocks from :func:`identify_blocks`.
+        now: Reference time (timezone-aware). Defaults to current UTC.
+        limit: Token budget for the active window (e.g. from
+            :data:`PLAN_BLOCK_TOKEN_BUDGETS`). Enables ``minutes_to_limit``.
+
+    Returns:
+        A :class:`BurnRate`. Projection and ETA fields are None when no window
+        is active or the rate is zero.
+    """
+    blocks = list(blocks)
+    now = now or datetime.now(timezone.utc)
+    tokens_per_minute, cost_per_minute = hourly_burn_rate(blocks, now)
+
+    active = active_block(blocks, now)
+    projected: Optional[int] = None
+    minutes_to_limit: Optional[float] = None
+
+    if active is not None:
+        remaining_minutes = active.seconds_to_reset(now) / 60.0
+        projected = int(active.total_tokens + tokens_per_minute * remaining_minutes)
+        if limit and tokens_per_minute > 0:
+            remaining_tokens = limit - active.total_tokens
+            minutes_to_limit = (
+                remaining_tokens / tokens_per_minute if remaining_tokens > 0 else 0.0
+            )
+
+    return BurnRate(
+        tokens_per_minute=tokens_per_minute,
+        cost_per_hour=cost_per_minute * 60.0,
+        projected_total=projected,
+        minutes_to_limit=minutes_to_limit,
+        active=active,
+    )
 
 
 def _parse_iso(ts_str: object) -> Optional[datetime]:

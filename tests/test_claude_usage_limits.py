@@ -11,6 +11,8 @@ from tools.claude_usage_limits import (
     UsageBlock,
     active_block,
     blocks_from_sessions,
+    compute_burn_rate,
+    hourly_burn_rate,
     identify_blocks,
 )
 
@@ -173,3 +175,56 @@ def test_blocks_from_sessions_skips_malformed_rows() -> None:
     blocks = blocks_from_sessions(sessions)
     assert len(blocks) == 1
     assert blocks[0].total_tokens == 1_000  # only the one good row counted
+
+
+# --------------------------------------------------------------------------- #
+# Burn-rate analytics
+# --------------------------------------------------------------------------- #
+def test_burn_rate_basic_projection_and_eta() -> None:
+    now = _dt(14, 0)
+    blocks = identify_blocks(
+        [
+            (_dt(13, 0), 2_000, 0.10),
+            (_dt(13, 30), 2_000, 0.10),
+            (_dt(14, 0), 2_000, 0.10),
+        ]
+    )  # active window 13:00-18:00, 6_000 tokens over the trailing hour
+    br = compute_burn_rate(blocks, now=now, limit=PLAN_BLOCK_TOKEN_BUDGETS["Pro"])
+
+    assert br.tokens_per_minute == pytest.approx(100.0)   # 6_000 / 60
+    assert br.cost_per_hour == pytest.approx(0.30)
+    assert br.active is blocks[0]
+    # 4h (240 min) left in the window: 6_000 + 100*240.
+    assert br.projected_total == 30_000
+    # (19_000 - 6_000) / 100 tokens-per-min.
+    assert br.minutes_to_limit == pytest.approx(130.0)
+
+
+def test_burn_rate_no_active_window() -> None:
+    now = _dt(14, 0)
+    blocks = identify_blocks([(_dt(1, 0), 5_000, 0.05)])  # window 01:00-06:00, long past
+    br = compute_burn_rate(blocks, now=now, limit=19_000)
+
+    assert br.tokens_per_minute == 0.0
+    assert br.active is None
+    assert br.projected_total is None
+    assert br.minutes_to_limit is None
+
+
+def test_burn_rate_zero_when_limit_already_exceeded() -> None:
+    now = _dt(14, 0)
+    blocks = identify_blocks([(_dt(13, 0), 10_000, 0.1), (_dt(14, 0), 10_000, 0.1)])
+    br = compute_burn_rate(blocks, now=now, limit=19_000)  # 20_000 already used
+
+    assert br.minutes_to_limit == 0.0
+
+
+def test_hourly_burn_rate_ignores_gap_blocks() -> None:
+    now = _dt(14, 0)
+    gap = UsageBlock(
+        start=_dt(13, 0), end=_dt(14, 0), last_activity=_dt(13, 30),
+        total_tokens=9_999, is_gap=True,
+    )
+    tokens_per_min, cost_per_min = hourly_burn_rate([gap], now=now)
+    assert tokens_per_min == 0.0
+    assert cost_per_min == 0.0
