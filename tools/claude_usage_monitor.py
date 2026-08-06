@@ -725,6 +725,31 @@ def _rotate_level(score: float) -> str:
     return "none"
 
 
+def _rotate_status_card(sessions) -> dict:
+    """Dashboard traffic light: worst rotate state across the given sessions.
+
+    Returns kwargs for CTkLabel.configure. Callers pass LIVE sessions only —
+    a finished session cannot be rotated, so grading one would be noise.
+    """
+    worst = None
+    flagged = 0
+    for s in sessions:
+        sub = _rotate_subscores(s)
+        if sub is None:
+            continue
+        if worst is None or sub["total"] > worst:
+            worst = sub["total"]
+        if _rotate_level(sub["total"]) != "none":
+            flagged += 1
+
+    if worst is None:
+        return {"text": "—", "text_color": "gray"}
+
+    label, color = _rotate_pill_state(worst)
+    suffix = f" ({flagged})" if flagged > 1 else ""
+    return {"text": f"{label}{suffix}", "text_color": color}
+
+
 def _should_notify(state: dict, session_id: str, new_level: str) -> bool:
     """Return True if a new_level alert should fire for this session.
 
@@ -1113,6 +1138,10 @@ class ClaudeUsageMonitor(ctk.CTkToplevel):
             ("total_sessions", "Sessions", "0"),
             ("total_turns", "Total Turns", "0"),
             ("total_tokens", "Total Tokens", "0"),
+            # Standing traffic light for live sessions. The banner only fires on
+            # a threshold upgrade and is dismissible, so without this the
+            # Dashboard says nothing about rotation once an alert is acknowledged.
+            ("rotate_status", "Rotate (live)", "—"),
         ]
         for i, (key, label, default) in enumerate(stats_def):
             card = ctk.CTkFrame(self._stats_frame, corner_radius=10, fg_color="#2b2b2b")
@@ -1334,6 +1363,7 @@ class ClaudeUsageMonitor(ctk.CTkToplevel):
 
         for i, (key, label) in enumerate([
             ("d_cache_eff", "Cache Eff"),
+            ("d_rebuild", "Rebuild (last 5)"),
             ("d_cold_turns", "Cold Turns"),
             ("d_cache_trend", "Cache Trend"),
         ]):
@@ -1636,6 +1666,12 @@ class ClaudeUsageMonitor(ctk.CTkToplevel):
         self._card_widgets["total_sessions"].configure(text=str(len(windowed)))
         self._card_widgets["total_turns"].configure(text=f"{total_turns:,}")
         self._card_widgets["total_tokens"].configure(text=_format_tokens(total_tokens))
+
+        # Rotate traffic light — worst LIVE session, ignoring the time window
+        # (a live session is live regardless of which window is selected).
+        self._card_widgets["rotate_status"].configure(**_rotate_status_card(
+            s for s in self._sessions if s["session_id"] in self._active_ids
+        ))
 
         # Peak hours
         self._render_peak_hours(windowed)
@@ -2380,7 +2416,9 @@ class ClaudeUsageMonitor(ctk.CTkToplevel):
         else:
             self._detail_card_widgets["d_waste"].configure(text="—", text_color="gray")
 
-        # Cache Eff card
+        # Cache Eff card. NOTE this is a whole-session average and so lags
+        # badly — it can read 92% while the last 5 turns run at 5%. The Rebuild
+        # card beside it is the recent view; read them together.
         cache_eff = _cache_efficiency(
             s["total_input"], s["total_cache_read"], s["total_cache_write"]
         )
@@ -2390,6 +2428,21 @@ class ClaudeUsageMonitor(ctk.CTkToplevel):
                         else "#e0b020" if cache_eff >= 0.3
                         else "#ff4444"),
         )
+
+        # Rebuild card — the figure the rotate score actually grades on.
+        # Banded on _REBUILD_FLOOR / _REBUILD_CEIL so the colour matches the
+        # score rather than being a second opinion.
+        if len(s["turn_costs"]) >= 5:
+            rebuild = _rebuild_share(s["turn_costs"])
+            self._detail_card_widgets["d_rebuild"].configure(
+                text=f"{rebuild * 100:.0f}%",
+                text_color=("#ff4444" if rebuild >= _REBUILD_CEIL
+                            else "#e0b020" if rebuild >= _REBUILD_FLOOR
+                            else "#44cc44"),
+            )
+        else:
+            self._detail_card_widgets["d_rebuild"].configure(
+                text="—", text_color="gray")
 
         # Cold Turns card
         total_turns = s["assistant_turns"]

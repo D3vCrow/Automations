@@ -269,6 +269,42 @@ def test_rotate_calibration_bands():
     assert cum._TREND_DROP_FLOOR < cum._TREND_DROP_CEIL
 
 
+def test_rotate_status_card_empty_when_nothing_live():
+    from tools.claude_usage_monitor import _rotate_status_card
+
+    assert _rotate_status_card([])["text"] == "—"
+    # sessions too short to score also yield no verdict
+    short = _make_session([_turn(0.05)] * 3, assistant_turns=3)
+    assert _rotate_status_card([short])["text"] == "—"
+
+
+def test_rotate_status_card_reports_worst_session():
+    from tools.claude_usage_monitor import _rotate_status_card
+
+    healthy = _make_session([_turn(0.05)] * 10, assistant_turns=10)
+    warm = [_turn(cost=0.03, inp=8, out=400, cr=200_000, cw=2_000)] * 8
+    broken_turns = [_turn(cost=0.55, inp=8, out=400, cr=10_000, cw=200_000)] * 5
+    broken = _make_session(warm + broken_turns, assistant_turns=50)
+
+    assert _rotate_status_card([healthy])["text"] == "KEEP GOING"
+    # the worst session decides, not the average or the first
+    assert _rotate_status_card([healthy, broken])["text"] == "ROTATE NOW"
+    assert _rotate_status_card([broken, healthy])["text"] == "ROTATE NOW"
+
+
+def test_rotate_status_card_counts_multiple_flagged():
+    from tools.claude_usage_monitor import _rotate_status_card
+
+    warm = [_turn(cost=0.03, inp=8, out=400, cr=200_000, cw=2_000)] * 8
+    bad = [_turn(cost=0.55, inp=8, out=400, cr=10_000, cw=200_000)] * 5
+    broken = _make_session(warm + bad, assistant_turns=50)
+    healthy = _make_session([_turn(0.05)] * 10, assistant_turns=10)
+
+    # one flagged -> no count suffix; two -> suffix
+    assert _rotate_status_card([broken, healthy])["text"] == "ROTATE NOW"
+    assert _rotate_status_card([broken, broken])["text"] == "ROTATE NOW (2)"
+
+
 def test_waste_factor_is_priced_not_token_counted():
     """Regression for the clauditor bug (discovery 2026-08-02).
 
