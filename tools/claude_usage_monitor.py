@@ -965,7 +965,13 @@ _SESSION_COLUMNS = (
     ("init",         "Init",      60,  True),
     ("cost",         "Cost",      70,  True),
     ("last_turn",    "Last Turn", 75,  True),
-    ("waste",        "Drift",     55,  True),
+    # Rebuild sits immediately left of Rotate on purpose: it is the number that
+    # decides the verdict most of the time, so the two read as reason + score.
+    # Cost Drift used to live here and was moved to the detail card — it uses a
+    # first-5-turns baseline and disagreed with the verdict (a session flagged
+    # at 66% on 87.5% rebuild showed Drift 5.3x against a real cost spike
+    # of 1.59x), so as the only visible hint it pointed the wrong way.
+    ("rebuild",      "Rebuild",   65,  True),
     ("rotate",       "Rotate",    70,  True),
     ("duration",     "Duration",  70,  True),
     ("date",         "Date",      110, False),
@@ -2152,8 +2158,8 @@ class ClaudeUsageMonitor(ctk.CTkToplevel):
             tok_cr = s["total_cache_read"]; tok_cw = s["total_cache_write"]
             total_tokens = tok_in + tok_cr + tok_cw + tok_out
 
-            wf = _waste_factor(s["turn_costs"])
-            waste_str = f"{wf:.1f}x" if wf is not None else "—"
+            rebuild_str = (f"{_rebuild_share(s['turn_costs']) * 100:.0f}%"
+                           if len(s["turn_costs"]) >= 5 else "—")
             init_tokens = _turn_total_tokens(s["turn_costs"][0]) if s["turn_costs"] else 0
             last_turn_tokens = _turn_total_tokens(s["turn_costs"][-1]) if s["turn_costs"] else 0
             duration = _duration_str(s["first_timestamp"], s["last_timestamp"])
@@ -2184,7 +2190,7 @@ class ClaudeUsageMonitor(ctk.CTkToplevel):
                 _format_tokens(init_tokens),
                 _format_cost(s["total_cost"]),
                 _format_tokens(last_turn_tokens),
-                waste_str, rot_display, duration, date_str,
+                rebuild_str, rot_display, duration, date_str,
             )
             tree.insert(
                 "", "end", iid=s["session_id"],
