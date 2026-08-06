@@ -58,20 +58,36 @@ MODEL_PRICING = {
 # Fallback pricing (use Sonnet rates as conservative default)
 _DEFAULT_PRICING = MODEL_PRICING["claude-sonnet-4-6"]
 
-# Cold-turn detection
-_COLD_INPUT_MIN = 2000
-_COLD_CACHE_RATIO_MAX = 0.5
+# Cold-turn detection.
+# A turn is cold when it REBUILDS more context than it reuses. Claude Code puts
+# rebuilt context in cache_creation_input_tokens, not input_tokens — on a warm
+# session input_tokens is routinely single-digit while cache_creation is 200k+.
+# The old rule keyed on input_tokens and so never fired (1 hit in 426 sessions).
+_COLD_MIN_TOKENS = 2000          # ignore trivial turns
+_COLD_REBUILD_RATIO = 1.0        # cache_write > cache_read * this => cold
 
-# Rotate Now score weights (sum to 1.0)
-_ROTATE_W_SAVINGS = 0.50
-_ROTATE_W_WASTE = 0.20
-_ROTATE_W_CACHE_TREND = 0.15
-_ROTATE_W_TURN_COUNT = 0.10
-_ROTATE_W_COLD_CLUSTER = 0.05
+# Rotate Now score weights (sum to 1.0).
+# Session length is deliberately NOT a factor: long cache-healthy sessions are an
+# accepted working mode (ADR 2026-07-03, Dev/knowledge/decisions/
+# 2026-06-28-spend-long-sessions-accepted-mode.md). Every sub-score below is
+# priced — a raw token count is not a cost, since cache reads bill at 0.1x
+# input and cache writes at 1.25x (discovery 2026-08-02).
+_ROTATE_W_SAVINGS = 0.35         # recent cost spike vs this session's own median
+_ROTATE_W_REBUILD = 0.35         # share of recent cost spent re-creating cache
+_ROTATE_W_CACHE_TREND = 0.20     # cache efficiency fallen from its own peak
+_ROTATE_W_COLD_CLUSTER = 0.10    # rebuild-dominant turns bunched at the end
 
-# Rotate pill thresholds
+# Rotate sub-score curves, calibrated on 426 local sessions >=30 turns.
+# rebuild share is bimodal: median 0.09, p75 0.14, p90 0.68 — the gap between
+# 0.20 and 0.70 is empty, so it maps cleanly onto the 0..100 ramp.
+_REBUILD_FLOOR, _REBUILD_CEIL = 0.20, 0.70
+_TREND_DROP_FLOOR, _TREND_DROP_CEIL = 0.05, 0.50
+_SPIKE_GAIN = 50.0               # 3x the median turn cost => full score
+
+# Rotate pill thresholds (recalibrated with the weights above; see
+# tests/test_claude_usage_monitor.py::test_rotate_calibration_bands)
 _ROTATE_RED = 60
-_ROTATE_AMBER = 30
+_ROTATE_AMBER = 35
 
 # Tool-spend heuristic (chars per token, standard rule of thumb)
 _TOOL_CHARS_PER_TOKEN = 4
@@ -413,13 +429,19 @@ def _duration_str(first_ts: str, last_ts: str) -> str:
 
 
 def _waste_factor(turn_costs: list) -> float | None:
-    """Waste factor: average tokens/turn in last 5 turns vs first 5 turns."""
+    """Cost multiple of the last 5 turns vs the first 5 turns.
+
+    Deliberately priced, not a token count. Summing input + output + cache_read
+    + cache_write at face value reports a warm session as catastrophically
+    wasteful, because cache reads bill at 0.1x while making up ~95% of the
+    tokens (discovery 2026-08-02). Display only — the rotate score grades on
+    _cost_spike, which is baselined against the session median instead of its
+    first 5 turns.
+    """
     if len(turn_costs) < 6:
         return None
-    first5 = [_turn_total_tokens(tc) for tc in turn_costs[:5]]
-    last5 = [_turn_total_tokens(tc) for tc in turn_costs[-5:]]
-    base = sum(first5) / len(first5)
-    current = sum(last5) / len(last5)
+    base = sum(tc[1] for tc in turn_costs[:5]) / 5
+    current = sum(tc[1] for tc in turn_costs[-5:]) / 5
     if base <= 0:
         return None
     return current / base
@@ -430,14 +452,16 @@ def _turn_total_tokens(tc: tuple) -> int:
     return tc[2] + tc[3] + tc[4] + tc[5]
 
 
-def _is_cold_turn(input_tokens: int, cache_read: int) -> bool:
-    """A turn is cold when its fresh input dominates and the turn is non-trivial."""
-    if input_tokens < _COLD_INPUT_MIN:
+def _is_cold_turn(cache_read: int, cache_write: int) -> bool:
+    """A turn is cold when it rebuilds more context than it reuses.
+
+    Keys on cache_write vs cache_read, not on input_tokens: Claude Code bills
+    rebuilt context as cache_creation, so a turn re-caching a 200k context
+    still reports input_tokens in single digits.
+    """
+    if (cache_read + cache_write) < _COLD_MIN_TOKENS:
         return False
-    denom = input_tokens + cache_read
-    if denom == 0:
-        return False
-    return (cache_read / denom) < _COLD_CACHE_RATIO_MAX
+    return cache_write > cache_read * _COLD_REBUILD_RATIO
 
 
 def _cache_efficiency(input_tokens: int, cache_read: int, cache_write: int) -> float:
@@ -468,15 +492,77 @@ def _cache_trend(turn_costs: list) -> float | None:
 
 def _cold_turn_count(turn_costs: list) -> int:
     """Number of turns satisfying the cold rule."""
-    return sum(1 for tc in turn_costs if _is_cold_turn(tc[2], tc[4]))
+    return sum(1 for tc in turn_costs if _is_cold_turn(tc[4], tc[5]))
 
 
 def _cold_turns_cluster_end(turn_costs: list) -> bool:
     """True when at least 3 of the last 5 turns are cold (recent cache invalidation)."""
     if len(turn_costs) < 5:
         return False
-    last5 = turn_costs[-5:]
-    return sum(1 for tc in last5 if _is_cold_turn(tc[2], tc[4])) >= 3
+    return _cold_turns_at_end(turn_costs) >= 3
+
+
+def _cold_turns_at_end(turn_costs: list) -> int:
+    """How many of the last 5 turns are rebuild-dominant (0..5)."""
+    return sum(1 for tc in turn_costs[-5:] if _is_cold_turn(tc[4], tc[5]))
+
+
+def _rebuild_share(turn_costs: list, window: int = 5) -> float:
+    """Share of the recent window's dollar cost spent re-creating cache (0..1).
+
+    This is the honest "rotate now" signal. Cost rises when the cache BREAKS —
+    context moving from cache_read at 0.1x to cache_creation at 1.25x — not when
+    context merely grows. clauditor ships the same detector in its cache_health
+    module but wires its nudge to a raw token ratio instead; this is the priced
+    equivalent.
+    """
+    if not turn_costs:
+        return 0.0
+    comp = _cost_composition(turn_costs[-window:])
+    if comp["total"] <= 0:
+        return 0.0
+    return comp["cache_write"] / comp["total"]
+
+
+def _cache_eff_drop_from_peak(turn_costs: list, window: int = 5) -> float:
+    """How far the latest window's cache efficiency sits below the session peak.
+
+    Baselining against the session's own best window rather than its first 5
+    turns matters: the opening turns of ANY session are cold by construction, so
+    a first-5 baseline makes the trend read positive on almost everything (it
+    contributed a non-zero score on 6% of 426 local sessions).
+    """
+    if len(turn_costs) < window * 2:
+        return 0.0
+    effs = []
+    for i in range(len(turn_costs) - window + 1):
+        win = turn_costs[i:i + window]
+        effs.append(_cache_efficiency(
+            sum(r[2] for r in win), sum(r[4] for r in win), sum(r[5] for r in win)
+        ))
+    return max(0.0, max(effs) - effs[-1])
+
+
+def _cost_spike(turn_costs: list, window: int = 5) -> float:
+    """Latest window's median turn cost as a multiple of the session median.
+
+    Baselined on the session median, not its first 5 turns. A session's opening
+    turns are its cheapest by construction, so a first-5 baseline scores every
+    long session as expensive — it read 84.9 on a 920-turn session whose cache
+    was 98.6% healthy.
+    """
+    if len(turn_costs) < window * 2:
+        return 1.0
+    costs = sorted(tc[1] for tc in turn_costs)
+    mid = len(costs) // 2
+    median = costs[mid] if len(costs) % 2 else (costs[mid - 1] + costs[mid]) / 2
+    recent = sorted(tc[1] for tc in turn_costs[-window:])
+    rmid = len(recent) // 2
+    recent_median = (recent[rmid] if len(recent) % 2
+                     else (recent[rmid - 1] + recent[rmid]) / 2)
+    if median <= 0:
+        return 1.0
+    return recent_median / median
 
 
 def _estimate_tool_tokens(payload: dict | list | str | None) -> int:
@@ -512,17 +598,23 @@ def _clamp(value: float, lo: float = 0.0, hi: float = 100.0) -> float:
 def _rotate_subscores(session: dict) -> dict | None:
     """Compute the five weighted sub-scores for a session.
 
+    Every sub-score is priced. Session length is not graded — see the weight
+    block for the ADR that retired it.
+
     Returns None when the session has fewer than 5 turns. Shape:
         {
             "cont_cost": float,
-            "fresh_proj": float,
+            "median_cost": float,
             "raw": {subscore: raw_0_100, ...},
             "weighted": {subscore: weighted_contribution, ...},
             "total": float,              # 0..100
             "extras": {                  # supporting values for the explanation
-                "early_eff": float,
+                "peak_eff": float,
                 "late_eff": float,
                 "waste_factor": float | None,
+                "spike": float,
+                "rebuild": float,
+                "cold_n": int,
                 "turns": int,
                 "cluster_end": bool,
             },
@@ -532,68 +624,66 @@ def _rotate_subscores(session: dict) -> dict | None:
     if len(tc) < 5:
         return None
 
-    first5_costs = [row[1] for row in tc[:5]]
     last5_costs = [row[1] for row in tc[-5:]]
-    fresh_proj = sum(first5_costs) / len(first5_costs)
     cont_cost = sum(last5_costs) / len(last5_costs)
 
-    # Savings
-    if cont_cost <= 0:
-        savings_raw = 0.0
-    else:
-        savings_raw = _clamp((cont_cost - fresh_proj) / cont_cost * 100)
+    # Cost spike — recent turns vs this session's own median turn.
+    spike = _cost_spike(tc)
+    savings_raw = _clamp((spike - 1.0) * _SPIKE_GAIN)
 
-    # Waste
-    wf = _waste_factor(tc)
-    waste_raw = _clamp((wf - 1) * 25) if wf is not None else 0.0
+    # Cache rebuild — the share of recent spend going to cache re-creation.
+    rebuild = _rebuild_share(tc)
+    rebuild_raw = _clamp(
+        (rebuild - _REBUILD_FLOOR) / (_REBUILD_CEIL - _REBUILD_FLOOR) * 100
+    )
 
-    # Cache trend (None when <10 turns)
-    trend = session.get("cache_trend")
-    cache_trend_raw = _clamp(-trend * 200) if trend is not None else 0.0
+    # Cache efficiency fallen from this session's own peak.
+    drop = _cache_eff_drop_from_peak(tc)
+    cache_trend_raw = _clamp(
+        (drop - _TREND_DROP_FLOOR) / (_TREND_DROP_CEIL - _TREND_DROP_FLOOR) * 100
+    )
 
-    # Turn count
-    turns = session["assistant_turns"]
-    turn_count_raw = _clamp(max(0, turns - 25) * 2)
-
-    # Cold cluster
-    cluster_end = bool(session.get("cold_turns_cluster_end"))
-    cold_cluster_raw = 100.0 if cluster_end else 0.0
+    # Rebuild-dominant turns bunched at the end: 1 => 0, 2 => 50, 3+ => 100.
+    cold_n = _cold_turns_at_end(tc)
+    cold_cluster_raw = _clamp((cold_n - 1) / 2 * 100)
 
     raw = {
         "savings": savings_raw,
-        "waste": waste_raw,
+        "rebuild": rebuild_raw,
         "cache_trend": cache_trend_raw,
-        "turn_count": turn_count_raw,
         "cold_cluster": cold_cluster_raw,
     }
     weighted = {
         "savings": _ROTATE_W_SAVINGS * savings_raw,
-        "waste": _ROTATE_W_WASTE * waste_raw,
+        "rebuild": _ROTATE_W_REBUILD * rebuild_raw,
         "cache_trend": _ROTATE_W_CACHE_TREND * cache_trend_raw,
-        "turn_count": _ROTATE_W_TURN_COUNT * turn_count_raw,
         "cold_cluster": _ROTATE_W_COLD_CLUSTER * cold_cluster_raw,
     }
     total = sum(weighted.values())
 
-    # Early / late cache efficiency (recomputed for explanation text; cheap)
+    # Window cache efficiency (recomputed for explanation text; cheap)
     def window_eff(window):
         inp = sum(row[2] for row in window)
         cr = sum(row[4] for row in window)
         cw = sum(row[5] for row in window)
         return _cache_efficiency(inp, cr, cw)
 
+    late_eff = window_eff(tc[-5:])
     return {
         "cont_cost": cont_cost,
-        "fresh_proj": fresh_proj,
+        "median_cost": cont_cost / spike if spike > 0 else cont_cost,
         "raw": raw,
         "weighted": weighted,
         "total": total,
         "extras": {
-            "early_eff": window_eff(tc[:5]),
-            "late_eff": window_eff(tc[-5:]),
-            "waste_factor": wf,
-            "turns": turns,
-            "cluster_end": cluster_end,
+            "peak_eff": late_eff + drop,
+            "late_eff": late_eff,
+            "waste_factor": _waste_factor(tc),
+            "spike": spike,
+            "rebuild": rebuild,
+            "cold_n": cold_n,
+            "turns": session["assistant_turns"],
+            "cluster_end": bool(session.get("cold_turns_cluster_end")),
         },
     }
 
@@ -707,22 +797,25 @@ def _rotate_explanation(sub: dict) -> str:
     dominant = max(weighted, key=weighted.get)
     ex = sub["extras"]
 
+    if weighted[dominant] <= 0:
+        return "Cache healthy — nothing to reclaim by rotating"
     if dominant == "savings":
         return (
-            f"Last 5 turns avg {_format_cost(sub['cont_cost'])} "
-            f"vs projected fresh {_format_cost(sub['fresh_proj'])}"
+            f"Last 5 turns cost {_format_cost(sub['cont_cost'])} each — "
+            f"{ex['spike']:.1f}x this session's median turn"
         )
-    if dominant == "waste" and ex["waste_factor"] is not None:
-        return f"Context bloat: last-5 turns use {ex['waste_factor']:.1f}x tokens vs first-5"
+    if dominant == "rebuild":
+        return (
+            f"{ex['rebuild'] * 100:.0f}% of recent spend is rebuilding cache, "
+            f"not reading it"
+        )
     if dominant == "cache_trend":
         return (
-            f"Cache efficiency falling: "
-            f"{ex['early_eff'] * 100:.0f}% → {ex['late_eff'] * 100:.0f}%"
+            f"Cache efficiency fallen from its peak: "
+            f"{ex['peak_eff'] * 100:.0f}% → {ex['late_eff'] * 100:.0f}%"
         )
-    if dominant == "turn_count":
-        return f"Long session: {ex['turns']} turns in"
     if dominant == "cold_cluster":
-        return "Cold turns clustering at session end"
+        return f"{ex['cold_n']} of the last 5 turns rebuilt more than they reused"
     return "—"
 
 
@@ -845,7 +938,7 @@ _SESSION_COLUMNS = (
     ("init",         "Init",      60,  True),
     ("cost",         "Cost",      70,  True),
     ("last_turn",    "Last Turn", 75,  True),
-    ("waste",        "Waste",     55,  True),
+    ("waste",        "Drift",     55,  True),
     ("rotate",       "Rotate",    70,  True),
     ("duration",     "Duration",  70,  True),
     ("date",         "Date",      110, False),
@@ -1225,7 +1318,7 @@ class ClaudeUsageMonitor(ctk.CTkToplevel):
             ("d_cache_write", "Cache Write"),
             ("d_cost", "Total Cost"),
             ("d_last_turn", "Last Turn Tok"),
-            ("d_waste", "Waste Factor"),
+            ("d_waste", "Cost Drift"),
         ]):
             card = ctk.CTkFrame(self._detail_cards_frame, corner_radius=8, fg_color="#2b2b2b")
             card.grid(row=0, column=i, padx=4, pady=4, sticky="nsew")
@@ -2277,11 +2370,13 @@ class ClaudeUsageMonitor(ctk.CTkToplevel):
             self._turn_stat_widgets["avg"].configure(text=_format_cost(stats["avg"]))
             self._turn_stat_widgets["peak"].configure(text=_format_cost(stats["peak"]))
 
+        # Cost drift is informational, not a rotate trigger: every session's
+        # opening turns are its cheapest, so this reads high on healthy long
+        # sessions too. The rotate score grades on _cost_spike instead.
         wf = _waste_factor(s["turn_costs"])
         if wf is not None:
-            waste_text = f"{wf:.1f}x"
-            color = "#44cc44" if wf < 3 else "#ff9500" if wf < 8 else "#ff4444"
-            self._detail_card_widgets["d_waste"].configure(text=waste_text, text_color=color)
+            self._detail_card_widgets["d_waste"].configure(
+                text=f"{wf:.1f}x", text_color="gray")
         else:
             self._detail_card_widgets["d_waste"].configure(text="—", text_color="gray")
 
@@ -2362,12 +2457,12 @@ class ClaudeUsageMonitor(ctk.CTkToplevel):
         cum_cost = 0.0
         for i, tc in enumerate(s["turn_costs"]):
             ts_str, cost = tc[0], tc[1]
-            inp, cr = tc[2], tc[4]
+            cr, cw = tc[4], tc[5]
             tokens = _turn_total_tokens(tc)
             cum_cost += cost
             ts = _parse_timestamp(ts_str)
             time_str = ts.astimezone(LOCAL_TZ).strftime("%H:%M:%S") if ts else "—"
-            cold = _is_cold_turn(inp, cr)
+            cold = _is_cold_turn(cr, cw)
             marker = "●"
             tag = "cold" if cold else "warm"
             self._turn_tree.insert("", "end", values=(

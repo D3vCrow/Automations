@@ -16,24 +16,38 @@ from tools.claude_usage_monitor import (  # noqa: E402
 
 
 # ---------- _is_cold_turn ----------
+# Signature is (cache_read, cache_write). A turn is cold when it REBUILDS more
+# context than it reuses. Keying on input_tokens (the old rule) never fired,
+# because Claude Code bills rebuilt context as cache_creation and leaves
+# input_tokens in single digits on a warm session.
 
-def test_is_cold_turn_true_when_mostly_fresh_input():
-    # 5000 input, 1000 cache_read -> ratio = 1000 / 6000 = 0.167 < 0.5, and input >= 2000
-    assert _is_cold_turn(5000, 1000) is True
+def test_is_cold_turn_true_when_rebuilding_more_than_reusing():
+    # 1000 cache_read, 20000 cache_write -> rebuilding, and above the 2000 floor
+    assert _is_cold_turn(1000, 20000) is True
 
 
-def test_is_cold_turn_false_when_cache_dominates():
-    # 3000 input, 20000 cache_read -> ratio = 20000 / 23000 = 0.87 >= 0.5
-    assert _is_cold_turn(3000, 20000) is False
+def test_is_cold_turn_false_when_cache_read_dominates():
+    # 20000 cache_read, 3000 cache_write -> reusing context, healthy
+    assert _is_cold_turn(20000, 3000) is False
 
 
 def test_is_cold_turn_false_for_tiny_turns_regardless_of_ratio():
-    # 500 input (below 2000 floor) -> always False
-    assert _is_cold_turn(500, 0) is False
+    # 1500 total (below 2000 floor) -> always False
+    assert _is_cold_turn(0, 1500) is False
 
 
 def test_is_cold_turn_false_when_both_zero():
     assert _is_cold_turn(0, 0) is False
+
+
+def test_is_cold_turn_ignores_tiny_input_tokens():
+    """Regression: the real shape of a broken warm session.
+
+    A turn that re-caches a 200k context reports input_tokens=8. The old rule
+    required input_tokens >= 2000 and so scored this as warm -- it fired on
+    1 of 426 local sessions.
+    """
+    assert _is_cold_turn(99_084, 1_772_580) is True
 
 
 # ---------- _cache_efficiency ----------
@@ -73,11 +87,12 @@ def test_cache_trend_near_zero_when_stable():
 # ---------- _cold_turn_count ----------
 
 def test_cold_turn_count_mixed():
+    # tuple layout: (ts, cost, input, output, cache_read, cache_write, model)
     turns = [
-        ("t", 0.0, 5000, 50, 500, 0, "m"),    # cold (big input, low cache)
-        ("t", 0.0, 3000, 50, 10000, 0, "m"),  # warm
-        ("t", 0.0, 500, 50, 0, 0, "m"),       # tiny - not cold
-        ("t", 0.0, 6000, 50, 100, 0, "m"),    # cold
+        ("t", 0.0, 8, 50, 500, 9000, "m"),      # cold (rebuild >> reuse)
+        ("t", 0.0, 8, 50, 10000, 3000, "m"),    # warm
+        ("t", 0.0, 8, 50, 200, 400, "m"),       # tiny - not cold
+        ("t", 0.0, 8, 50, 100, 60000, "m"),     # cold
     ]
     assert _cold_turn_count(turns) == 2
 
@@ -85,20 +100,20 @@ def test_cold_turn_count_mixed():
 # ---------- _cold_turns_cluster_end ----------
 
 def test_cold_turns_cluster_end_false_with_few_turns():
-    turns = [("t", 0.0, 5000, 50, 0, 0, "m")] * 3
+    turns = [("t", 0.0, 8, 50, 100, 9000, "m")] * 3
     assert _cold_turns_cluster_end(turns) is False
 
 
 def test_cold_turns_cluster_end_true_when_3_of_last_5_are_cold():
-    warm = ("t", 0.0, 2000, 50, 10000, 0, "m")
-    cold = ("t", 0.0, 5000, 50, 100, 0, "m")
+    warm = ("t", 0.0, 8, 50, 10000, 1000, "m")
+    cold = ("t", 0.0, 8, 50, 100, 9000, "m")
     turns = [warm, warm, warm, cold, cold, warm, cold]  # last 5: warm, cold, cold, warm, cold
     assert _cold_turns_cluster_end(turns) is True
 
 
 def test_cold_turns_cluster_end_false_when_only_2_of_last_5_are_cold():
-    warm = ("t", 0.0, 2000, 50, 10000, 0, "m")
-    cold = ("t", 0.0, 5000, 50, 100, 0, "m")
+    warm = ("t", 0.0, 8, 50, 10000, 1000, "m")
+    cold = ("t", 0.0, 8, 50, 100, 9000, "m")
     turns = [warm, warm, warm, warm, cold, warm, cold]  # last 5: warm, warm, cold, warm, cold
     assert _cold_turns_cluster_end(turns) is False
 
@@ -160,8 +175,8 @@ def test_rotate_subscores_none_below_5_turns():
 
 def test_rotate_pill_state_thresholds():
     assert _rotate_pill_state(0)[0] == "KEEP GOING"
-    assert _rotate_pill_state(29.9)[0] == "KEEP GOING"
-    assert _rotate_pill_state(30)[0] == "CONSIDER ROTATING"
+    assert _rotate_pill_state(34.9)[0] == "KEEP GOING"
+    assert _rotate_pill_state(35)[0] == "CONSIDER ROTATING"
     assert _rotate_pill_state(59.9)[0] == "CONSIDER ROTATING"
     assert _rotate_pill_state(60)[0] == "ROTATE NOW"
     assert _rotate_pill_state(100)[0] == "ROTATE NOW"
@@ -175,33 +190,99 @@ def test_rotate_total_is_zero_for_uniform_cheap_session():
     assert sub["total"] < 1.0
 
 
-def test_rotate_total_red_for_severe_signals():
-    # Small cold-start turns, bloated bloated late turns, degrading cache.
-    # Waste factor must be > 1, so early-turn token totals are smaller than late.
-    first5 = [_turn(cost=0.05, inp=1500, out=200, cr=800, cw=0)] * 5
-    last5 = [_turn(cost=0.80, inp=8000, out=500, cr=1500, cw=0)] * 5
-    session = _make_session(
-        first5 + last5,
-        assistant_turns=50,
-        cluster_end=True,
-        trend=-0.2,
-    )
-    sub = _rotate_subscores(session)
+def test_rotate_ignores_session_length():
+    """Long cache-healthy sessions are an accepted working mode (ADR 2026-07-03).
+
+    Same uniform healthy turns, 20x the turn count -> identical score.
+    """
+    short = _rotate_subscores(_make_session([_turn(0.05)] * 10, assistant_turns=10))
+    long_ = _rotate_subscores(_make_session([_turn(0.05)] * 10, assistant_turns=900))
+    assert short is not None and long_ is not None
+    assert short["total"] == long_["total"]
+    assert long_["total"] < 1.0
+
+
+def test_rotate_total_red_when_cache_is_being_rebuilt():
+    """The real rotate condition: context moving from cache_read to cache_write.
+
+    Warm turns reuse a 200k context; the late turns re-create it every turn, so
+    the same context bills at 1.25x instead of 0.1x.
+    """
+    warm = [_turn(cost=0.03, inp=8, out=400, cr=200_000, cw=2_000)] * 8
+    broken = [_turn(cost=0.55, inp=8, out=400, cr=10_000, cw=200_000)] * 5
+    sub = _rotate_subscores(_make_session(warm + broken, assistant_turns=50))
     assert sub is not None
-    # savings ~94, waste ~75, trend 40, turns 50, cluster 100
-    # -> 0.50*94 + 0.20*75 + 0.15*40 + 0.10*50 + 0.05*100 ~= 78
-    assert sub["total"] >= 60   # red territory
+    assert sub["raw"]["rebuild"] > 80        # cost is nearly all cache creation
+    assert sub["raw"]["cold_cluster"] == 100  # 3+ of last 5 rebuild-dominant
+    assert sub["total"] >= 60                 # red territory
+
+
+def test_rotate_stays_quiet_on_a_long_warm_session_that_merely_grew():
+    """The clauditor false-rotation case: context grew 10x, all of it cache reads.
+
+    Naive token counting calls this ~10x wasteful. Priced, it is healthy: the
+    grown context bills at 0.1x, so cost per turn barely moves.
+    """
+    early = [_turn(cost=0.028, inp=8, out=400, cr=20_000, cw=1_500)] * 5
+    late = [_turn(cost=0.034, inp=8, out=400, cr=200_000, cw=1_500)] * 8
+    sub = _rotate_subscores(_make_session(early + late, assistant_turns=190))
+    assert sub is not None
+    assert sub["raw"]["rebuild"] == 0
+    assert sub["raw"]["cold_cluster"] == 0
+    assert sub["total"] < 35   # below the amber band
 
 
 def test_rotate_explanation_picks_dominant_factor():
-    first5 = [_turn(cost=0.05)] * 5
-    last5 = [_turn(cost=0.50)] * 5
-    session = _make_session(first5 + last5, assistant_turns=20, trend=0.0)
-    sub = _rotate_subscores(session)
+    warm = [_turn(cost=0.03, inp=8, out=400, cr=200_000, cw=2_000)] * 8
+    broken = [_turn(cost=0.55, inp=8, out=400, cr=10_000, cw=200_000)] * 5
+    sub = _rotate_subscores(_make_session(warm + broken, assistant_turns=50))
     assert sub is not None
     text = _rotate_explanation(sub)
-    # Savings should dominate (huge cost delta, nothing else triggered)
-    assert "projected fresh" in text
+    assert "rebuilding cache" in text or "median turn" in text
+
+
+def test_rotate_explanation_is_reassuring_when_nothing_fires():
+    sub = _rotate_subscores(_make_session([_turn(0.05)] * 10, assistant_turns=10))
+    assert sub is not None
+    assert "healthy" in _rotate_explanation(sub)
+
+
+def test_rotate_calibration_bands():
+    """Guards the weight/threshold set calibrated on 426 local sessions.
+
+    Those constants were picked together: with these weights the amber band at
+    35 puts 13.8% of sessions in an alert state (7.3% amber, 6.6% red). Changing
+    a weight without re-running the calibration silently moves the alert rate,
+    so this test fails loudly rather than letting the drift through.
+    """
+    import tools.claude_usage_monitor as cum
+
+    weights = (cum._ROTATE_W_SAVINGS, cum._ROTATE_W_REBUILD,
+               cum._ROTATE_W_CACHE_TREND, cum._ROTATE_W_COLD_CLUSTER)
+    assert abs(sum(weights) - 1.0) < 1e-9, "rotate weights must sum to 1.0"
+    assert not hasattr(cum, "_ROTATE_W_TURN_COUNT"), (
+        "session length was retired as a rotate input by ADR 2026-07-03"
+    )
+    assert 0 < cum._ROTATE_AMBER < cum._ROTATE_RED <= 100
+    assert cum._ROTATE_AMBER == 35 and cum._ROTATE_RED == 60
+    assert cum._REBUILD_FLOOR < cum._REBUILD_CEIL
+    assert cum._TREND_DROP_FLOOR < cum._TREND_DROP_CEIL
+
+
+def test_waste_factor_is_priced_not_token_counted():
+    """Regression for the clauditor bug (discovery 2026-08-02).
+
+    A turn reading 231k cached tokens against 2 fresh input tokens is cheap.
+    Summing token classes at face value called it ~10x wasteful; pricing it
+    shows the session costing slightly LESS per turn than at its start.
+    """
+    from tools.claude_usage_monitor import _waste_factor
+
+    early = [_turn(cost=0.040, inp=2, out=900, cr=25_000, cw=1_000)] * 5
+    late = [_turn(cost=0.032, inp=2, out=300, cr=231_455, cw=1_000)] * 5
+    wf = _waste_factor(early + late)
+    assert wf is not None
+    assert wf < 1.0, "cache-warm session must not read as wasteful"
 
 
 # =============================================================================
@@ -510,10 +591,10 @@ from tools.claude_usage_monitor import (  # noqa: E402
 class TestRotateLevel:
     def test_below_amber_is_none(self):
         assert _rotate_level(0) == "none"
-        assert _rotate_level(29.9) == "none"
+        assert _rotate_level(34.9) == "none"
 
     def test_amber_threshold(self):
-        assert _rotate_level(30) == "amber"
+        assert _rotate_level(35) == "amber"
         assert _rotate_level(59.9) == "amber"
 
     def test_red_threshold(self):
