@@ -28,7 +28,7 @@ from datetime import datetime
 from typing import Dict, List, Optional, Tuple, Any
 
 from tools._common.config import get_bool, get_config
-from tools._common.threadsafe import BoundedDeque
+from tools._common.threadsafe import BoundedDeque, safe_after
 from tools._common.atomic_io import atomic_write_json, read_json, sweep_stale_tmp
 from tools._common.verdict import (
     Verdict,
@@ -2135,7 +2135,7 @@ class App(AppBase):
                 wifi = netsh_wlan_info()
                 my_ssid = wifi.get("ssid", "")
             rec = recommend_channel(networks, my_ssid)
-            self.after(0, lambda: self._on_wifi_scan(networks, rec, my_ssid))
+            safe_after(self, 0, lambda: self._on_wifi_scan(networks, rec, my_ssid))
         threading.Thread(target=do_scan, daemon=True).start()
 
     def _on_wifi_scan(self, networks: List[Dict], rec: Dict, my_ssid: str):

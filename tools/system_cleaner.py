@@ -45,6 +45,7 @@ except ImportError:
 
 from tools._common.exceptions import narrow_excepts
 from tools._common.logging import get_logger
+from tools._common.threadsafe import safe_after
 
 # ──────────────────────────────────────────────
 TOOL_NAME = "System Cleaner Pro"
@@ -908,7 +909,9 @@ class App(ctk.CTkFrame):
             bvar.set(value)
 
     def _log(self, msg: str):
-        self.after(0, lambda m=msg: self._log_ui(m))
+        # Called from every worker thread — safe_after so a mid-run window
+        # close doesn't throw out of the worker.
+        safe_after(self, 0, lambda m=msg: self._log_ui(m))
 
     def _log_ui(self, msg: str):
         self._log_box.configure(state="normal")
@@ -939,7 +942,7 @@ class App(ctk.CTkFrame):
             size  = None
 
             if ctype in _NO_SIZE_TYPES:
-                self.after(0, lambda k=key: self._update_size_label(k, None))
+                safe_after(self, 0, lambda k=key: self._update_size_label(k, None))
                 continue
 
             if ctype == "recycle_bin":
@@ -965,9 +968,9 @@ class App(ctk.CTkFrame):
             else:
                 size = 0
 
-            self.after(0, lambda k=key, s=size: self._update_size_label(k, s))
+            safe_after(self, 0, lambda k=key, s=size: self._update_size_label(k, s))
 
-        self.after(0, self._scan_done)
+        safe_after(self, 0, self._scan_done)
 
     def _update_size_label(self, key: str, size):
         lbl = self._size_labels[key]
@@ -1130,7 +1133,7 @@ class App(ctk.CTkFrame):
         if mode is not DeleteMode.DRY_RUN:
             self._log(f"   Session total: {format_size(self._total_freed)}")
         self._log(f"{'=' * 45}\n")
-        self.after(0, lambda: self._clean_done(mode))
+        safe_after(self, 0, lambda: self._clean_done(mode))
 
     def _clean_done(self, mode: DeleteMode):
         self._is_cleaning = False
@@ -1367,7 +1370,7 @@ class App(ctk.CTkFrame):
             self._log(f"  {failed} processes denied access (normal)")
         self._log(f"  RAM freed: {format_size(freed)}")
 
-        self.after(0, lambda: self._ram_optimize_done(freed))
+        safe_after(self, 0, lambda: self._ram_optimize_done(freed))
 
     def _ram_optimize_done(self, freed: int):
         self._is_ram_opt = False
@@ -1430,7 +1433,7 @@ class App(ctk.CTkFrame):
         else:
             self._log("  Could not purge standby memory")
 
-        self.after(0, lambda: self._standby_purge_done(freed, success))
+        safe_after(self, 0, lambda: self._standby_purge_done(freed, success))
 
     def _standby_purge_done(self, freed: int, success: bool):
         self._is_ram_opt = False
@@ -1532,7 +1535,7 @@ class App(ctk.CTkFrame):
             log.exception("restart_explorer_worker failed")
             self._log(f"  Error: {e}")
 
-        self.after(0, lambda: self._explorer_btn.configure(
+        safe_after(self, 0, lambda: self._explorer_btn.configure(
             state="normal", text="Restart Explorer"))
 
     # ──────────────────────────────────────────

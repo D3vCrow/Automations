@@ -23,6 +23,7 @@ import customtkinter as ctk
 from tools._common.config import get_path
 from tools._common.exceptions import narrow_excepts
 from tools._common.logging import get_logger
+from tools._common.threadsafe import safe_after
 
 class OutputDirError(ValueError):
     """Raised when an output directory fails containment validation."""
@@ -669,13 +670,13 @@ def run_tool():
                     set_status("Recording failed — see error log.", "red")
                     _show_ffmpeg_log(log_path, "Recording Failed")
 
-                win.after(0, _on_fail)
+                safe_after(win, 0, _on_fail)
             else:
                 # Still running → recording started successfully
                 nonlocal record_start_time, timer_running
                 record_start_time = time.time()
                 timer_running = True
-                win.after(0, _tick_timer)
+                safe_after(win, 0, _tick_timer)
 
                 def _on_success():
                     start_rec_btn.configure(text="▶  Start Recording")
@@ -683,7 +684,7 @@ def run_tool():
                     set_status(f"Recording  →  {os.path.basename(out_file)}", "#4CAF50")
                     out_file_label.configure(text=out_file)
 
-                win.after(0, _on_success)
+                safe_after(win, 0, _on_success)
 
                 # Store log_file ref so stop_recording can close and clean up
                 recording_proc._log_file = log_file
@@ -1401,20 +1402,20 @@ def run_tool():
             result = subprocess.run(cmd, capture_output=True,
                                     creationflags=subprocess.CREATE_NO_WINDOW)
             if result.returncode == 0:
-                win.after(0, lambda: (
+                safe_after(win, 0, lambda: (
                     cap_result_label.configure(text=out_file),
                     set_status(f"Screenshot saved  →  {os.path.basename(out_file)}", "#4CAF50"),
                     cap_btn.configure(state="normal", text="📷  Capture Screenshot"),
                 ))
             else:
                 err = result.stderr.decode("utf-8", errors="replace")[-200:]
-                win.after(0, lambda e=err: (
+                safe_after(win, 0, lambda e=err: (
                     set_status("Capture failed.", "red"),
                     cap_result_label.configure(text=e, text_color="#FF6B6B"),
                     cap_btn.configure(state="normal", text="📷  Capture Screenshot"),
                 ))
         except (OSError, subprocess.SubprocessError, ValueError) as e:
-            win.after(0, lambda: (
+            safe_after(win, 0, lambda: (
                 set_status(f"Error: {e}", "red"),
                 cap_btn.configure(state="normal", text="📷  Capture Screenshot"),
             ))
@@ -1647,7 +1648,7 @@ def run_tool():
                     set_status("Conversion failed — check settings.", "red")
                     conv_result_label.configure(text=err[-300:] if err else "Unknown error",
                                                 text_color="#FF6B6B")
-            win.after(0, done)
+            safe_after(win, 0, done)
 
         threading.Thread(target=run, daemon=True).start()
 

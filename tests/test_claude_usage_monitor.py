@@ -1,11 +1,13 @@
 """Tests for pure helper functions in claude_usage_monitor."""
 from pathlib import Path
 import sys
+import threading
 
 # Make 'tools' importable when running pytest from project root
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
+import tools.claude_usage_monitor as cum  # noqa: E402
 from tools.claude_usage_monitor import (  # noqa: E402
     _is_cold_turn,
     _cache_efficiency,
@@ -773,3 +775,72 @@ class TestEvictInactiveNotifs:
         returned = _evict_inactive_notifs(state, set())
         assert returned is state
         assert state == {}
+
+
+class TestBgLoadWindowClosedMidLoad:
+    """Closing the window while _bg_load is in flight must not throw.
+
+    The loader thread ends with a hand-off back to the Tk main loop. If the
+    user closes the window during the initial load or a Refresh Now, that
+    hand-off used to raise RuntimeError("main thread is not in main loop")
+    from tkinter._register and print a traceback from the worker thread.
+
+    _bg_load is called as an unbound function with a stub 'self', so these
+    tests need no Tk root and no event loop.
+    """
+
+    class _DeadWindow:
+        """Window already destroyed: .after() raises like a dead main loop."""
+
+        def after(self, delay_ms, callback):
+            raise RuntimeError("main thread is not in main loop")
+
+    class _LiveWindow:
+        def __init__(self):
+            self.scheduled = []
+
+        def after(self, delay_ms, callback):
+            self.scheduled.append((delay_ms, callback))
+            return "after#1"
+
+    def _stub_sessions(self, monkeypatch, sessions):
+        monkeypatch.setattr(cum, "load_all_sessions", lambda: sessions)
+
+    def test_destroyed_window_does_not_raise(self, monkeypatch):
+        self._stub_sessions(monkeypatch, [{"session_id": "s1"}])
+        # Must return normally rather than propagate RuntimeError.
+        cum.ClaudeUsageMonitor._bg_load(self._DeadWindow())
+
+    def test_destroyed_window_does_not_raise_from_worker_thread(self, monkeypatch):
+        """The real shape: the throw happens on the loader thread."""
+        self._stub_sessions(monkeypatch, [{"session_id": "s1"}])
+        errors: list = []
+
+        def worker():
+            try:
+                cum.ClaudeUsageMonitor._bg_load(self._DeadWindow())
+            except BaseException as exc:  # noqa: BLE001 - test asserts nothing escapes
+                errors.append(exc)
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        t.join(timeout=5)
+        assert not t.is_alive(), "_bg_load hung"
+        assert not errors, f"_bg_load raised on the worker thread: {errors}"
+
+    def test_live_window_still_gets_the_handoff(self, monkeypatch):
+        """The guard must not silently drop the normal path."""
+        sessions = [{"session_id": "s1"}]
+        self._stub_sessions(monkeypatch, sessions)
+        win = self._LiveWindow()
+        cum.ClaudeUsageMonitor._bg_load(win)
+
+        assert len(win.scheduled) == 1
+        delay_ms, callback = win.scheduled[0]
+        assert delay_ms == 0
+
+        # The queued callback carries the loaded sessions through to _on_loaded.
+        seen = []
+        win._on_loaded = seen.append
+        callback()
+        assert seen == [sessions]

@@ -30,7 +30,7 @@ import psutil
 
 from tools._common.exceptions import narrow_excepts
 from tools._common.logging import get_logger
-from tools._common.threadsafe import BoundedDeque
+from tools._common.threadsafe import BoundedDeque, safe_after
 
 TOOL_NAME = "Folder Size Analyzer Pro"
 log = get_logger(__name__)
@@ -342,7 +342,7 @@ class FolderSizeAnalyzerApp(ctk.CTkFrame):
                     if os.path.isdir(full_path) and not entry.startswith('.'):
                         folder_paths.append(full_path)
             except PermissionError:
-                self.after(0, lambda: self._after_scan([]))
+                safe_after(self, 0, lambda: self._after_scan([]))
                 return
                 
             # Calculate total size for percentage calculations
@@ -364,8 +364,8 @@ class FolderSizeAnalyzerApp(ctk.CTkFrame):
                     # Update progress on the main thread
                     progress = (i + 1) / len(folder_paths)
                     label_text = f"Scanning... {i+1}/{len(folder_paths)} folders"
-                    self.after(0, lambda p=progress: self.progress_bar.set(p))
-                    self.after(0, lambda t=label_text: self.progress_label.configure(text=t))
+                    safe_after(self, 0, lambda p=progress: self.progress_bar.set(p))
+                    safe_after(self, 0, lambda t=label_text: self.progress_label.configure(text=t))
                     
                 except (OSError, PermissionError):
                     continue
@@ -375,11 +375,11 @@ class FolderSizeAnalyzerApp(ctk.CTkFrame):
                 if total_size > 0:
                     folder.size_percentage = (folder.size / total_size) * 100
                     
-            self.after(0, lambda data=folder_data: self._after_scan(data))
+            safe_after(self, 0, lambda data=folder_data: self._after_scan(data))
 
         except (OSError, PermissionError, TypeError) as e:
-            self.after(0, lambda: self._after_scan([]))
-            self.after(0, lambda err=e: messagebox.showerror("Scan Error", f"Error scanning directory:\n{str(err)}"))
+            safe_after(self, 0, lambda: self._after_scan([]))
+            safe_after(self, 0, lambda err=e: messagebox.showerror("Scan Error", f"Error scanning directory:\n{str(err)}"))
             
     def _after_scan(self, folders: List[FolderInfo]):
         """Called after scan completes (always on the Tk main thread via self.after)."""

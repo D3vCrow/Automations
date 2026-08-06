@@ -15,6 +15,8 @@ import customtkinter as ctk
 import tkinter as tk
 from tkinter import ttk
 
+from tools._common.threadsafe import safe_after
+
 try:
     from winotify import Notification as _WinotifyNotification  # type: ignore
     _HAS_TOAST = True
@@ -1505,7 +1507,9 @@ class ClaudeUsageMonitor(ctk.CTkToplevel):
         sessions = load_all_sessions()
         # Time-based liveness: PID-based detection was too sticky, leaving
         # LIVE badges on rows long after the CLI actually exited.
-        self.after(0, lambda: self._on_loaded(sessions))
+        # safe_after: the window can be closed mid-load (initial open or
+        # Refresh Now) — a bare .after() then raises on this worker thread.
+        safe_after(self, 0, lambda: self._on_loaded(sessions))
 
     def _on_loaded(self, sessions, _legacy=None):
         self._sessions = sessions
