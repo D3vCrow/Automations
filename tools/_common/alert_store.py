@@ -20,9 +20,20 @@ Design notes (2026-07-10 network-tools audit):
 from __future__ import annotations
 
 import json
+import logging
+import queue
 import sqlite3
+import threading
 import time
 from typing import Any, Optional
+
+log = logging.getLogger(__name__)
+
+_INSERT_SQL = (
+    "INSERT INTO alerts (ts, ts_epoch, severity, category, title, "
+    "details, count, first_seen, last_seen) VALUES (?,?,?,?,?,?,?,?,?)"
+)
+_UPDATE_SQL = "UPDATE alerts SET count=?, last_seen=? WHERE id=?"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS alerts (
@@ -85,32 +96,32 @@ class AlertStore:
             The new row id, or None if the write failed.
         """
         try:
-            details = alert.get("details", {}) or {}
-            ts = alert.get("timestamp", "")
-            if ts_epoch is None:
-                ts_epoch = float(details.get("_epoch", 0.0)) or time.time()
             con = self._connect()
-            cur = con.execute(
-                "INSERT INTO alerts (ts, ts_epoch, severity, category, title, "
-                "details, count, first_seen, last_seen) VALUES (?,?,?,?,?,?,?,?,?)",
-                (
-                    ts,
-                    float(ts_epoch),
-                    alert.get("severity", "INFO"),
-                    alert.get("category", "SYSTEM"),
-                    alert.get("title", ""),
-                    json.dumps(details, ensure_ascii=False),
-                    int(details.get("_count", 1)),
-                    details.get("_first_seen_ts", ts),
-                    details.get("_last_seen_ts", ts),
-                ),
-            )
+            cur = con.execute(_INSERT_SQL, self._insert_params(alert, ts_epoch))
             row_id = cur.lastrowid
             con.commit()
             con.close()
             return row_id
         except (sqlite3.Error, OSError, TypeError, ValueError):
             return None
+
+    @staticmethod
+    def _insert_params(alert: dict, ts_epoch: Optional[float]) -> tuple:
+        details = alert.get("details", {}) or {}
+        ts = alert.get("timestamp", "")
+        if ts_epoch is None:
+            ts_epoch = float(details.get("_epoch", 0.0)) or time.time()
+        return (
+            ts,
+            float(ts_epoch),
+            alert.get("severity", "INFO"),
+            alert.get("category", "SYSTEM"),
+            alert.get("title", ""),
+            json.dumps(details, ensure_ascii=False),
+            int(details.get("_count", 1)),
+            details.get("_first_seen_ts", ts),
+            details.get("_last_seen_ts", ts),
+        )
 
     def update_seen(self, row_id: Optional[int], count: int, last_seen: str) -> None:
         """Update a de-duplicated alert's rolling count and last-seen time.
@@ -124,10 +135,7 @@ class AlertStore:
             return
         try:
             con = self._connect()
-            con.execute(
-                "UPDATE alerts SET count=?, last_seen=? WHERE id=?",
-                (int(count), last_seen, int(row_id)),
-            )
+            con.execute(_UPDATE_SQL, (int(count), last_seen, int(row_id)))
             con.commit()
             con.close()
         except (sqlite3.Error, OSError, TypeError, ValueError):
@@ -228,3 +236,145 @@ class AlertStore:
             return int(removed)
         except (sqlite3.Error, OSError, TypeError, ValueError):
             return 0
+
+
+class BackgroundAlertStore(AlertStore):
+    """An :class:`AlertStore` whose writes never make the caller wait.
+
+    A commit on a busy hard disk takes 200 ms or more. The Network Intrusion
+    Detector logs alerts from its window thread and while holding a lock, so
+    those commits froze the window for seconds. Here ``insert`` and
+    ``update_seen`` only put the work on a queue. One writer thread saves
+    everything that is waiting in a single commit, on one open connection.
+
+    ``insert`` returns a negative placeholder id. Pass it to ``update_seen`` as
+    usual; the writer knows which row it became. Reads first wait for the queue
+    to empty, so they always see every alert logged so far.
+    """
+
+    _STOP = "stop"
+
+    def __init__(self, db_path: str) -> None:
+        super().__init__(db_path)
+        self._ops: "queue.Queue[tuple]" = queue.Queue()
+        self._start_lock = threading.Lock()
+        self._writer: Optional[threading.Thread] = None
+        self._next_token = 0
+        self._row_ids: dict[int, int] = {}  # placeholder -> row id (writer only)
+
+    # -- Writes: queue and return ------------------------------------------
+
+    def insert(self, alert: dict, ts_epoch: Optional[float] = None) -> Optional[int]:
+        """Queue *alert* for saving; return its placeholder id (None if invalid)."""
+        try:
+            params = self._insert_params(alert, ts_epoch)
+        except (TypeError, ValueError):
+            return None
+        with self._start_lock:
+            self._next_token -= 1
+            token = self._next_token
+        self._put(("insert", token, params))
+        return token
+
+    def update_seen(self, row_id: Optional[int], count: int, last_seen: str) -> None:
+        """Queue a new count and last-seen time for a stored alert."""
+        if row_id:
+            self._put(("update", int(row_id), int(count), last_seen))
+
+    def flush(self, timeout: float = 10.0) -> bool:
+        """Wait until everything queued so far is on disk.
+
+        Args:
+            timeout: Longest wait in seconds.
+
+        Returns:
+            True when the queue was written in time.
+        """
+        if self._writer is None:
+            return True
+        done = threading.Event()
+        self._put(("flush", done))
+        return done.wait(timeout)
+
+    def close(self, timeout: float = 5.0) -> None:
+        """Save what is still queued and stop the writer thread."""
+        writer = self._writer
+        if writer is not None and writer.is_alive():
+            self._put((self._STOP,))
+            writer.join(timeout)
+        self._writer = None
+
+    # -- Reads: drain first, then ask the database -------------------------
+
+    def load(self, *args: Any, **kwargs: Any) -> list[dict]:
+        """See :meth:`AlertStore.load`."""
+        self.flush()
+        return super().load(*args, **kwargs)
+
+    def count(self) -> int:
+        """See :meth:`AlertStore.count`."""
+        self.flush()
+        return super().count()
+
+    def prune_older_than(self, epoch: float) -> int:
+        """See :meth:`AlertStore.prune_older_than`."""
+        self.flush()
+        return super().prune_older_than(epoch)
+
+    # -- Writer thread ------------------------------------------------------
+
+    def _put(self, op: tuple) -> None:
+        with self._start_lock:
+            if self._writer is None or not self._writer.is_alive():
+                self._writer = threading.Thread(
+                    target=self._write_loop, daemon=True, name="alert-writer"
+                )
+                self._writer.start()
+            self._ops.put(op)
+
+    def _write_loop(self) -> None:
+        con: Optional[sqlite3.Connection] = None
+        stopping = False
+        while not stopping:
+            batch = [self._ops.get()]
+            while True:
+                try:
+                    batch.append(self._ops.get_nowait())
+                except queue.Empty:
+                    break
+            stopping = any(op[0] == self._STOP for op in batch)
+            try:
+                if con is None:
+                    con = self._connect()
+                    # With WAL this survives an app crash. Only a power cut
+                    # can lose the last moment of alerts.
+                    con.execute("PRAGMA synchronous=NORMAL")
+                new_ids: dict[int, int] = {}
+                for op in batch:
+                    self._apply(con, op, new_ids)
+                con.commit()
+                # Only now: a failed batch is rolled back, and its row ids
+                # will be given to other alerts.
+                self._row_ids.update(new_ids)
+            except (sqlite3.Error, OSError) as exc:
+                log.warning("could not save %d alert change(s): %s", len(batch), exc)
+                if con is not None:
+                    con.close()
+                    con = None
+            for op in batch:
+                if op[0] == "flush":
+                    op[1].set()
+        if con is not None:
+            con.close()
+
+    def _apply(
+        self, con: sqlite3.Connection, op: tuple, new_ids: dict[int, int]
+    ) -> None:
+        if op[0] == "insert":
+            new_ids[op[1]] = con.execute(_INSERT_SQL, op[2]).lastrowid
+        elif op[0] == "update":
+            row_id = op[1]
+            if row_id < 0:
+                row_id = new_ids.get(row_id) or self._row_ids.get(row_id)
+            if row_id is not None:
+                con.execute(_UPDATE_SQL, (op[2], op[3], row_id))
