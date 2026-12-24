@@ -14,9 +14,12 @@ import subprocess
 import platform
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
-from typing import List, Dict, Tuple, Optional, Any
+from typing import List, Dict, Tuple, Optional, Any, Set
 
+from tools._common.fast_procs import CpuMeter, list_processes
+from tools._common.fast_walk import dir_size, walk_files
 from tools._common.threadsafe import BoundedDeque, SnapshotDict
+from tools._common.tree_sync import sync_rows
 
 import tkinter as tk
 from tkinter import ttk, messagebox
@@ -165,6 +168,11 @@ class Alert:
 # Engine
 # ─────────────────────────────────────────────
 
+def _is_skipped_dir(name: str) -> bool:
+    """True for hidden and system folders the large-file scan leaves out."""
+    return name.startswith('.') or name.lower() in ('$recycle.bin', 'system volume information')
+
+
 class SystemHealthEngine:
     def __init__(self):
         self.max_samples = 1800  # 30 min at 1s
@@ -180,10 +188,17 @@ class SystemHealthEngine:
         self._cpu_temp_method: Optional[str] = None  # "ohm", "wmi", None
         self._cpu_temp_tested = False
 
+        # Last sensor readings (GPU temp, GPU usage, CPU temp). Reading them
+        # starts a process each time, so refresh_sensors() runs in its own loop
+        # and collect_sample() only copies the latest values.
+        self._sensors: Tuple[Optional[float], Optional[float], Optional[float]] = (None, None, None)
+
         # Delta tracking
         self._prev_disk_io: Optional[Any] = None
         self._prev_net_io: Optional[Any] = None
         self._prev_time: float = time.time()
+
+        self._cpu_meter = CpuMeter()
 
         # Alert cooldowns
         self._alert_cooldown: Dict[str, float] = {}
@@ -257,12 +272,9 @@ class SystemHealthEngine:
         except _PSUTIL_OR_OS:
             pass
 
-        # GPU
-        gpu = self._get_gpu_info()
-        s.gpu_temp, s.gpu_usage, s.gpu_name = gpu
-
-        # CPU temp
-        s.cpu_temp = self._get_cpu_temp()
+        # GPU and CPU temperature (kept fresh by refresh_sensors)
+        s.gpu_temp, s.gpu_usage, s.cpu_temp = self._sensors
+        s.gpu_name = self._gpu_name
 
         # Uptime
         try:
@@ -272,6 +284,13 @@ class SystemHealthEngine:
 
         self.samples.append(s)
         return s
+
+    def refresh_sensors(self) -> None:
+        """Read GPU and CPU temperature. Slow (up to seconds): never on the UI thread."""
+        gpu_temp, gpu_usage, _name = self._get_gpu_info()
+        # Show the GPU at once; the first CPU temperature check takes longer.
+        self._sensors = (gpu_temp, gpu_usage, self._sensors[2])
+        self._sensors = (gpu_temp, gpu_usage, self._get_cpu_temp())
 
     def _get_gpu_info(self) -> Tuple[Optional[float], Optional[float], Optional[str]]:
         if not self._gpu_available:
@@ -417,32 +436,24 @@ class SystemHealthEngine:
     # ── Processes ──
 
     def get_processes(self) -> List[Dict]:
-        procs = []
-        for p in psutil.process_iter(['pid', 'name', 'cpu_percent', 'memory_info',
-                                       'memory_percent', 'status', 'exe']):
-            try:
-                info = p.info
-                pid = info['pid']
-                # Skip System Idle Process (PID 0) — shows misleading 2400% on multi-core
-                if pid == 0:
-                    continue
-                mi = info.get('memory_info')
-                ram_mb = mi.rss / (1024 * 1024) if mi else 0
-                # psutil.cpu_percent() already returns value in [0, 100*num_cores]; clamp to [0, 100]
-                raw_cpu = info.get('cpu_percent', 0) or 0.0
-                norm_cpu = min(raw_cpu, 100.0)
-                procs.append({
-                    "pid": pid,
-                    "name": info.get('name', '?'),
-                    "cpu": round(norm_cpu, 1),
-                    "ram_mb": ram_mb,
-                    "ram_pct": info.get('memory_percent', 0) or 0,
-                    "status": info.get('status', '?'),
-                    "path": info.get('exe') or "",
-                })
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-                continue
-        return procs
+        running = list_processes()
+        cpu = self._cpu_meter.update(running, time.perf_counter())
+        total_ram = psutil.virtual_memory().total
+        return [
+            {
+                "pid": p.pid,
+                "name": p.name or "?",
+                # 100 = one full core; clamp processes that use several
+                "cpu": round(min(cpu[p.pid], 100.0), 1),
+                "ram_mb": p.rss / (1024 * 1024),
+                "ram_pct": 100 * p.rss / total_ram,
+                "status": "stopped" if p.suspended else "running",
+                "path": p.exe,
+            }
+            for p in running
+            # Skip System Idle Process (PID 0) — shows misleading 2400% on multi-core
+            if p.pid != 0
+        ]
 
     # ── Startup ──
 
@@ -568,26 +579,12 @@ class SystemHealthEngine:
         for base in paths:
             if not os.path.isdir(base):
                 continue
-            try:
-                for root, dirs, files in os.walk(base):
-                    if callback:
-                        callback(root)
-                    # Skip system/hidden dirs
-                    dirs[:] = [d for d in dirs if not d.startswith('.') and
-                               d.lower() not in ('$recycle.bin', 'system volume information')]
-                    for f in files:
-                        try:
-                            fp = os.path.join(root, f)
-                            sz = os.path.getsize(fp)
-                            if sz >= min_bytes:
-                                results.append({
-                                    "path": fp, "size": sz,
-                                    "modified": os.path.getmtime(fp)
-                                })
-                        except (OSError, PermissionError):
-                            continue
-            except (OSError, PermissionError):
-                continue
+            for entry, st in walk_files(base, skip_dir=_is_skipped_dir, on_dir=callback):
+                if st.st_size >= min_bytes:
+                    results.append({
+                        "path": entry.path, "size": st.st_size,
+                        "modified": st.st_mtime
+                    })
         results.sort(key=lambda x: x["size"], reverse=True)
         return results[:200]
 
@@ -611,20 +608,8 @@ class SystemHealthEngine:
         if os.path.isdir(prefetch):
             locations.append(("Windows Prefetch", prefetch))
 
-        results = []
-        for name, path in locations:
-            try:
-                total = 0
-                for root, dirs, files in os.walk(path):
-                    for f in files:
-                        try:
-                            total += os.path.getsize(os.path.join(root, f))
-                        except (OSError, PermissionError):
-                            pass
-                results.append({"name": name, "path": path, "size": total})
-            except (OSError, PermissionError):
-                results.append({"name": name, "path": path, "size": 0})
-        return results
+        return [{"name": name, "path": path, "size": dir_size(path)}
+                for name, path in locations]
 
     # ── System info ──
 
@@ -660,9 +645,13 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         self.running = True
         self.engine = SystemHealthEngine()
 
-        # Queues
+        # Queues. Folder scans take many seconds, so they get their own worker:
+        # sharing one would stop the live readings until the scan is done.
         self.work_q: queue.Queue = queue.Queue()
+        self.scan_q: queue.Queue = queue.Queue()
         self.result_q: queue.Queue = queue.Queue()
+        # Timer jobs still waiting or running; the timer never queues a second.
+        self._pending_jobs: Set[str] = set()
 
         # Chart data
         self._chart_window = 300  # seconds
@@ -678,9 +667,10 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         self._apply_tree_style()
         self._build_ui()
 
-        # Start worker
-        t = threading.Thread(target=self._worker_loop, daemon=True)
-        t.start()
+        # Start workers: live readings, and slow folder scans
+        for jobs in (self.work_q, self.scan_q):
+            threading.Thread(target=self._worker_loop, args=(jobs,), daemon=True).start()
+        threading.Thread(target=self._sensor_loop, daemon=True).start()
 
         # Prime CPU percent (first call always returns 0)
         psutil.cpu_percent(interval=None)
@@ -712,7 +702,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         self.pack(fill="both", expand=True)
 
         # Notebook
-        self.nb = ctk.CTkTabview(self)
+        self.nb = ctk.CTkTabview(self, command=self._on_tab_change)
         self.nb.pack(fill="both", expand=True, padx=6, pady=6)
 
         self.tab_overview = self.nb.add("Overview")
@@ -878,13 +868,14 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
     def _populate_proc_tree(self, procs: List[Dict]):
         self._all_procs = procs
-        self.proc_tree.delete(*self.proc_tree.get_children())
 
         # Filter
         filt = self._proc_filter
         filtered = procs
         if filt:
             filtered = [p for p in procs if filt in p["name"].lower() or filt in str(p["pid"])]
+        else:
+            filtered = list(procs)
 
         # Sort
         col = self._proc_sort_col
@@ -899,13 +890,16 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
         filtered.sort(key=sort_key, reverse=self._proc_sort_rev)
 
-        for p in filtered[:500]:  # cap display
-            self.proc_tree.insert("", "end", values=(
+        # Row id = PID, so the selected process stays selected across refreshes.
+        sync_rows(self.proc_tree, [
+            (f"pid-{p['pid']}", (
                 p["pid"], p["name"],
                 f"{p['cpu']:.1f}", f"{p['ram_mb']:.0f}",
                 f"{p['ram_pct']:.1f}", p["status"],
                 p["path"]
-            ))
+            ), ())
+            for p in filtered[:500]  # cap display
+        ])
         self._proc_count_lbl.configure(text=f"{len(filtered)} processes")
 
     def _kill_selected_process(self):
@@ -1002,10 +996,12 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                      text_color=C_WHITE).pack(anchor="w", padx=10, pady=(6, 0))
         self.temp_frame = ctk.CTkFrame(temp_card, fg_color="transparent")
         self.temp_frame.pack(fill="x", padx=10, pady=(0, 8))
-        self._temp_labels: List[ctk.CTkLabel] = []
-
-        # Load temp sizes on tab open
-        self.after(1000, self._load_temp_sizes)
+        measuring = ctk.CTkLabel(self.temp_frame, text="Measuring...",
+                                 font=("Segoe UI", 10), text_color=C_GRAY)
+        measuring.pack(anchor="w")
+        # The sizes are loaded when the tab first opens, see _on_tab_change
+        self._temp_labels: List[Any] = [measuring]
+        self._temp_sizes_asked = False
 
     def _update_drive_bars(self, disk_usage: Dict):
         # Create/update bars for each drive
@@ -1038,6 +1034,9 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                 text=f"{fmt_size(info['used'])} / {fmt_size(info['total'])} ({info['percent']:.0f}%) — {fmt_size(info['free'])} free")
 
     def _start_large_file_scan(self):
+        if "large_files" in self._pending_jobs:
+            return
+        self._pending_jobs.add("large_files")
         self._lf_status.configure(text="Scanning...")
         user = os.path.expanduser("~")
         paths = [
@@ -1046,10 +1045,10 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
             os.path.join(user, "Downloads"),
             os.path.join(user, "Videos"),
         ]
-        self.work_q.put_nowait(("large_files", paths, 100))
+        self.scan_q.put_nowait(("large_files", paths, 100))
 
     def _load_temp_sizes(self):
-        self.work_q.put_nowait(("temp_sizes",))
+        self.scan_q.put_nowait(("temp_sizes",))
 
     # ── Startup Tab ──
 
@@ -1271,10 +1270,10 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
     # ── Worker thread ──
 
-    def _worker_loop(self):
+    def _worker_loop(self, jobs: queue.Queue):
         while self.running:
             try:
-                job = self.work_q.get(timeout=0.3)
+                job = jobs.get(timeout=0.3)
             except queue.Empty:
                 continue
             try:
@@ -1296,20 +1295,42 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                     self.result_q.put(("startup", items))
             except _PSUTIL_OR_OS:
                 pass
+            finally:
+                self._pending_jobs.discard(job[0])
+
+    def _sensor_loop(self):
+        """Keep the temperatures fresh without holding up the live readings."""
+        while self.running:
+            self.engine.refresh_sensors()
+            time.sleep(4)
 
     def _tick(self):
         if not self.running:
             return
-        self.work_q.put_nowait(("sample",))
+        self._queue_once("sample")
         self._tick_counter += 1
         # Auto-refresh processes every 3rd tick when tab is visible
         if self._tick_counter % 3 == 0:
-            try:
-                if self.nb.get() == "Processes":
-                    self.work_q.put_nowait(("processes",))
-            except tk.TclError:
-                pass
+            self._on_tab_change()
         self.after(self._refresh_ms, self._tick)
+
+    def _queue_once(self, kind: str):
+        """Queue a live job unless the same job is still waiting or running."""
+        if kind not in self._pending_jobs:
+            self._pending_jobs.add(kind)
+            self.work_q.put_nowait((kind,))
+
+    def _on_tab_change(self):
+        """Load what the open tab shows: the process list, or once the TEMP sizes."""
+        try:
+            tab = self.nb.get()
+            if tab == "Processes":
+                self._queue_once("processes")
+            elif tab == "Disk" and not self._temp_sizes_asked:
+                self._temp_sizes_asked = True
+                self._load_temp_sizes()
+        except tk.TclError:
+            pass
 
     def _process_queue(self):
         try:

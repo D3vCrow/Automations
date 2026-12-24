@@ -48,7 +48,9 @@ from datetime import datetime
 from typing import Dict, List, Optional, Tuple, Set
 
 from tools._common.threadsafe import BoundedDeque, SnapshotDict
-from tools._common.alert_store import AlertStore
+from tools._common.fast_procs import list_processes
+from tools._common.tree_sync import sync_rows
+from tools._common.alert_store import BackgroundAlertStore
 from tools._common.atomic_io import atomic_write_json, read_json, sweep_stale_tmp
 from tools._common.verdict import (
     Verdict,
@@ -1110,7 +1112,9 @@ class NetworkMonitor:
         # Durable threat/alert history (survives app close) — own DB file per
         # tool; see plans/2026-07-10-network-tools-audit.md.
         db_dir = os.path.dirname(self.state_path) or "."
-        self.alert_store = AlertStore(os.path.join(db_dir, "nid_incidents.db"))
+        # Background writes: log() runs on the window thread and under
+        # _alert_lock, where a slow disk commit would freeze the window.
+        self.alert_store = BackgroundAlertStore(os.path.join(db_dir, "nid_incidents.db"))
 
         # Clear any temp files left behind by an atomic write that crashed
         # mid-rename (see tools/_common/atomic_io.py).
@@ -1329,24 +1333,16 @@ class NetworkMonitor:
             conns = psutil.net_connections(kind="inet")
         except psutil.Error:
             return conns_out
+        procs = {p.pid: p for p in list_processes()}
 
         for c in conns:
             try:
                 if not c.raddr:
                     continue
                 pid = c.pid or 0
-                pname = "?"
-                exe_path = ""
-                try:
-                    if pid:
-                        proc = psutil.Process(pid)
-                        pname = proc.name()
-                        try:
-                            exe_path = proc.exe()
-                        except psutil.Error:
-                            exe_path = ""
-                except psutil.Error:
-                    pname = "?"
+                proc = procs.get(pid) if pid else None
+                pname = proc.name if proc else "?"
+                exe_path = proc.exe if proc else ""
 
                 la = f"{c.laddr.ip}:{c.laddr.port}" if c.laddr else ""
                 ra = f"{c.raddr.ip}:{c.raddr.port}" if c.raddr else ""
@@ -1508,18 +1504,12 @@ class NetworkMonitor:
                          {"process": proc, "connection": raddr})
 
         # Check for running Tor processes even without active connections
-        try:
-            for proc in psutil.process_iter(["name", "exe"]):
-                try:
-                    name = proc.info["name"].lower()
-                    if name in TOR_PROCESSES:
-                        self.log("WARN", "SYSTEM",
-                                 "Tor process running on system",
-                                 {"process": name})
-                except (psutil.Error, AttributeError, KeyError):
-                    pass
-        except psutil.Error:
-            pass
+        for proc in list_processes():
+            name = proc.name.lower()
+            if name in TOR_PROCESSES:
+                self.log("WARN", "SYSTEM",
+                         "Tor process running on system",
+                         {"process": name})
 
     def _detect_audio_spying(self):
         """Detect processes that may be recording audio/microphone"""
@@ -1538,16 +1528,12 @@ class NetworkMonitor:
                          "Possible audio recording process detected via WMI",
                          {"processes": out.strip()[:300]})
 
-            for proc in psutil.process_iter(["name", "exe", "pid"]):
-                try:
-                    name = proc.info["name"].lower()
-                    if name in SUSPICIOUS_AUDIO_PROCESSES:
-                        self.log("HIGH", "SYSTEM",
-                                 "Suspicious audio-capable process detected",
-                                 {"process": name, "pid": proc.info["pid"],
-                                  "exe": proc.info.get("exe", "")})
-                except (psutil.Error, AttributeError, KeyError):
-                    pass
+            for proc in list_processes():
+                name = proc.name.lower()
+                if name in SUSPICIOUS_AUDIO_PROCESSES:
+                    self.log("HIGH", "SYSTEM",
+                             "Suspicious audio-capable process detected",
+                             {"process": name, "pid": proc.pid, "exe": proc.exe})
         except psutil.Error:
             pass
 
@@ -2345,12 +2331,22 @@ class App(ctk.CTkFrame):
         self.passive_scan = tk.BooleanVar(value=True)
         self.refresh_ms = tk.IntVar(value=3500)
 
-        self.cidr = tk.StringVar(value=parse_ipconfig_subnet() or "")
-        self.gateway = tk.StringVar(value=get_default_gateway() or "")
-        self.localip = tk.StringVar(value=local_ipv4() or "")
+        # Filled in by _await_network; asking Windows takes a second or more.
+        self.cidr = tk.StringVar(value="")
+        self.gateway = tk.StringVar(value="")
+        self.localip = tk.StringVar(value="")
+        self._network_facts: Optional[Tuple[str, str, str]] = None
+        self._network_ready = False
+        self._scanning = False
 
         self._last_conns: List[Dict] = []
         self._last_scan_ts: str = ""
+
+        # Table row id -> the record that row shows, per table. Actions read the
+        # record from here, so a refresh can never make them hit another row.
+        self._conn_rows: Dict[str, Dict] = {}
+        self._alert_rows: Dict[str, Dict] = {}
+        self._threat_rows: Dict[str, Dict] = {}
 
         # Rolling (epoch, active_count, flagged_count) samples for the Summary
         # activity chart. One sample per UI tick; 200 caps ~10 min at the 3.5 s
@@ -2376,9 +2372,31 @@ class App(ctk.CTkFrame):
 
         threading.Thread(target=self._worker_loop, daemon=True).start()
 
-        self.after(600, self.scan_now)
+        threading.Thread(target=self._detect_network, daemon=True).start()
+        self.after(100, self._await_network)
         self.after(900, self._ensure_passive)
         self.after(700, self._ui_tick)
+
+    # ── Startup facts ─────────────────────────────────────────────────────────
+
+    def _detect_network(self):
+        """Look up subnet, gateway and local IP (background thread)."""
+        self._network_facts = (
+            parse_ipconfig_subnet() or "",
+            get_default_gateway() or "",
+            local_ipv4() or "",
+        )
+
+    def _await_network(self):
+        """Show the network facts once they are known, then start scanning."""
+        if self._network_facts is None:
+            self.after(100, self._await_network)
+            return
+        for var, value in zip((self.cidr, self.gateway, self.localip), self._network_facts):
+            if not var.get().strip():  # keep anything typed in the meantime
+                var.set(value)
+        self._network_ready = True
+        self.scan_now()
 
     # ── Style helper (called ONCE) ────────────────────────────────────────────
 
@@ -2430,7 +2448,8 @@ class App(ctk.CTkFrame):
         # --- Plain-language verdict banner (the single top-line answer) ---
         self._build_verdict_banner()
 
-        self.nb = ctk.CTkTabview(self)
+        # Fill a tab the moment it opens instead of at the next timer tick.
+        self.nb = ctk.CTkTabview(self, command=self.refresh_all)
         nb = self.nb
         nb.pack(fill="both", expand=True, padx=20, pady=(0, 20))
 
@@ -2825,19 +2844,9 @@ class App(ctk.CTkFrame):
         sel = self.conn_tree.selection()
         if not sel:
             return
-        iid = sel[0]
-        try:
-            idx = int(iid.split("-")[1])
-        except (ValueError, IndexError):
+        conn = self._conn_rows.get(sel[0])
+        if conn is None:
             return
-
-        # Resolve the index against the currently displayed (filtered) list
-        filter_val = self.conn_filter.get()
-        filtered = self._filtered_conns(filter_val)
-        if idx < 0 or idx >= len(filtered):
-            return
-
-        conn = filtered[idx]
         ConnectionDetailPopup(self.parent, conn, self.mon, self.refresh_connections)
 
     def _filtered_conns(self, filter_val: str) -> List[Dict]:
@@ -3056,20 +3065,21 @@ class App(ctk.CTkFrame):
     # ─────────────────────────────────────────────────────────────────────────
 
     def scan_now(self):
-        try:
+        """Ask for a scan. At most one waits, so slow scans cannot pile up."""
+        if self.worker_q.empty():
             self.worker_q.put_nowait("scan")
-        except queue.Full:
-            pass
 
     def force_stop(self):
         self.running = False
         self.mon.stop_passive_sniff()
-        # Flush any history changes deferred by the write debounce.
-        self._flush_history()
         try:
             self.parent.destroy()
         except tk.TclError:
             pass
+        # Save after the window is gone, so closing feels instant: history
+        # changes held back by the write debounce, then the queued alerts.
+        self._flush_history()
+        self.mon.alert_store.close()
 
     def export_report(self):
         path = filedialog.asksaveasfilename(
@@ -3304,14 +3314,7 @@ class App(ctk.CTkFrame):
         sel = self.conn_tree.selection()
         if not sel:
             return None
-        try:
-            idx = int(sel[0].split("-")[1])
-        except (ValueError, IndexError):
-            return None
-        filtered = self._filtered_conns(self.conn_filter.get())
-        if idx < len(filtered):
-            return filtered[idx]
-        return None
+        return self._conn_rows.get(sel[0])
 
     def trust_connection_ip(self):
         conn = self._selected_conn()
@@ -3359,14 +3362,7 @@ class App(ctk.CTkFrame):
         sel = self.threat_tree.selection()
         if not sel:
             return None
-        try:
-            idx = int(sel[0].split("-")[1])
-        except (ValueError, IndexError):
-            return None
-        threats = self.mon.get_active_threats()
-        if idx < len(threats):
-            return threats[idx]
-        return None
+        return self._threat_rows.get(sel[0])
 
     def threats_kill_process(self):
         alert = self._selected_threat_alert()
@@ -3444,6 +3440,7 @@ class App(ctk.CTkFrame):
                 continue
 
             if job == "scan":
+                self._scanning = True
                 try:
                     cidr = self.cidr.get().strip() or None
                     gw = self.gateway.get().strip() or None
@@ -3471,13 +3468,16 @@ class App(ctk.CTkFrame):
 
                 except Exception as e:  # noqa: BLE001 - boundary: scan worker top-level; logs error and keeps daemon thread alive
                     self.mon.log("WARN", "SYSTEM", "Scan error", {"error": str(e)})
+                finally:
+                    self._scanning = False
 
     def _ensure_passive(self):
         if self.passive_scan.get():
-            self.mon.start_passive_sniff()
+            # Loading scapy takes seconds; never do that on the window thread.
+            threading.Thread(target=self.mon.start_passive_sniff, daemon=True).start()
 
     def _ui_tick(self):
-        if self.running:
+        if self.running and self._network_ready and not self._scanning:
             self.scan_now()
         self._sample_activity()
         self.refresh_all()
@@ -3521,8 +3521,6 @@ class App(ctk.CTkFrame):
             self.refresh_threats()
 
     def refresh_devices(self):
-        for i in self.dev_tree.get_children():
-            self.dev_tree.delete(i)
         items = [
             (mac, info)
             for mac, info in (self.mon.known_devices or {}).items()
@@ -3532,31 +3530,33 @@ class App(ctk.CTkFrame):
             key=lambda x: (1 if x[0] in self.mon.trusted else 0, x[1].get("last_seen", "")),
             reverse=True,
         )
+        rows = []
         for mac, info in items[:900]:
             trusted = "YES" if mac in self.mon.trusted else ""
             label = self.mon.trusted.get(mac, {}).get("label", "") if mac in self.mon.trusted else ""
-            self.dev_tree.insert("", "end", iid=f"dev-{mac}",
-                                 values=(trusted, label, mac, info.get("last_ip", ""),
-                                         info.get("last_seen", "")))
+            rows.append((f"dev-{mac}", (trusted, label, mac, info.get("last_ip", ""),
+                                        info.get("last_seen", "")), ()))
+        sync_rows(self.dev_tree, rows)
         self.dev_summary.configure(
             text=f"Devices: {len(items)} (Trusted: {len(self.mon.trusted)})"
         )
 
     def refresh_connections(self):
-        for i in self.conn_tree.get_children():
-            self.conn_tree.delete(i)
         filter_val = self.conn_filter.get()
         filtered = self._filtered_conns(filter_val)
-        for idx, c in enumerate(filtered[:800]):
+        rows = []
+        self._conn_rows = {}
+        for c in filtered[:800]:
             trust = c.get("trust", "unknown")
             org = c.get("org", "")
             if len(org) > 35:
                 org = org[:32] + "..."
-            iid = f"c-{idx}"
+            iid = f"c-{c.get('pid', 0)}|{c.get('laddr', '')}|{c.get('raddr', '')}"
             rep = c.get("rep", REP_UNCHECKED)
-            self.conn_tree.insert(
-                "", "end", iid=iid,
-                values=(
+            self._conn_rows.setdefault(iid, c)
+            rows.append((
+                iid,
+                (
                     trust.upper(),
                     rep,
                     c.get("process", "?"),
@@ -3567,15 +3567,16 @@ class App(ctk.CTkFrame):
                     org,
                     c.get("status", ""),
                 ),
-                tags=(trust,),
-            )
-            self.conn_tree.tag_configure(trust, foreground=TRUST_COLORS.get(trust, "white"))
+                (trust,),
+            ))
+        for trust, color in TRUST_COLORS.items():
+            self.conn_tree.tag_configure(trust, foreground=color)
+        sync_rows(self.conn_tree, rows)
 
     def refresh_alerts(self):
-        for i in self.alert_tree.get_children():
-            self.alert_tree.delete(i)
         recent = list(reversed(self.mon.snapshot_alerts()[-800:]))
-        idx = 0
+        rows = []
+        self._alert_rows = {}
         for a in recent:
             if not self.alert_passes_filter(a):
                 continue
@@ -3583,32 +3584,26 @@ class App(ctk.CTkFrame):
             cnt = int(a.get("details", {}).get("_count", 1))
             if cnt > 1:
                 title = f"{title}  (x{cnt})"
-            self.alert_tree.insert("", "end", iid=f"a-{idx}",
-                                   values=(a.get("timestamp", ""), a.get("severity", ""),
-                                           a.get("category", ""), title))
-            idx += 1
+            iid = f"a-{id(a)}"  # the live alert dict: same alert, same id
+            self._alert_rows[iid] = a
+            rows.append((iid, (a.get("timestamp", ""), a.get("severity", ""),
+                               a.get("category", ""), title), ()))
+        sync_rows(self.alert_tree, rows)
 
     def show_alert_details(self):
         sel = self.alert_tree.selection()
         if not sel:
             return
-        try:
-            idx = int(sel[0].split("-")[1])
-        except (ValueError, IndexError):
+        alert = self._alert_rows.get(sel[0])
+        if alert is None:
             return
-        recent = list(reversed(self.mon.snapshot_alerts()[-800:]))
-        filtered = [a for a in recent if self.alert_passes_filter(a)]
-        if idx < 0 or idx >= len(filtered):
-            return
-        text = json.dumps(filtered[idx], indent=2, ensure_ascii=False)
+        text = json.dumps(alert, indent=2, ensure_ascii=False)
         self.alert_details.configure(state="normal")
         self.alert_details.delete("1.0", "end")
         self.alert_details.insert("1.0", text)
         self.alert_details.configure(state="disabled")
 
     def refresh_history(self):
-        for i in self.hist_tree.get_children():
-            self.hist_tree.delete(i)
         filt = self.hist_filter.get().lower()
         trust_order = {"dangerous": 0, "suspicious": 1, "unknown": 2}
         with self._history_lock:
@@ -3617,17 +3612,17 @@ class App(ctk.CTkFrame):
             hist_values,
             key=lambda e: (trust_order.get(e.get("trust", "unknown"), 2), e.get("last_seen", "")),
         )
-        for idx, e in enumerate(entries):
+        rows = []
+        for e in entries:
             trust = e.get("trust", "unknown")
             if filt != "all" and trust != filt:
                 continue
             org = e.get("org", "")
             if len(org) > 35:
                 org = org[:32] + "..."
-            iid = f"h-{idx}"
-            self.hist_tree.insert(
-                "", "end", iid=iid,
-                values=(
+            rows.append((
+                f"h-{e.get('remote_ip', '')}",
+                (
                     trust.upper(),
                     e.get("rep", ""),
                     e.get("remote_ip", ""),
@@ -3640,30 +3635,26 @@ class App(ctk.CTkFrame):
                     e.get("last_seen", ""),
                     e.get("times_seen", 1),
                 ),
-                tags=(trust,),
-            )
-            self.hist_tree.tag_configure(trust, foreground=TRUST_COLORS.get(trust, "white"))
+                (trust,),
+            ))
+        for trust, color in TRUST_COLORS.items():
+            self.hist_tree.tag_configure(trust, foreground=color)
+        sync_rows(self.hist_tree, rows)
 
     def refresh_trust(self):
         # Device trust (MAC)
-        for i in self.trust_tree.get_children():
-            self.trust_tree.delete(i)
-        for mac, info in sorted(self.mon.trusted.items()):
-            self.trust_tree.insert("", "end", iid=f"t-{mac}",
-                                   values=(mac, info.get("label", ""), info.get("first_seen", "")))
+        sync_rows(self.trust_tree, [
+            (f"t-{mac}", (mac, info.get("label", ""), info.get("first_seen", "")), ())
+            for mac, info in sorted(self.mon.trusted.items())
+        ])
         # Connection trust (IP)
-        for i in self.trust_ip_tree.get_children():
-            self.trust_ip_tree.delete(i)
-        for ip, info in sorted(self.mon.conn_trust.trusted_ips.items()):
-            self.trust_ip_tree.insert("", "end", iid=f"tip-{ip}",
-                                      values=(ip, info.get("label", ""),
-                                              info.get("first_seen", ""),
-                                              info.get("notes", "")))
+        sync_rows(self.trust_ip_tree, [
+            (f"tip-{ip}", (ip, info.get("label", ""), info.get("first_seen", ""),
+                           info.get("notes", "")), ())
+            for ip, info in sorted(self.mon.conn_trust.trusted_ips.items())
+        ])
 
     def refresh_threats(self):
-        for i in self.threat_tree.get_children():
-            self.threat_tree.delete(i)
-
         level = self.mon.compute_threat_level()
         color = THREAT_LEVEL_COLORS.get(level, "white")
         self.threat_level_label.configure(text=level, text_color=color)
@@ -3677,13 +3668,13 @@ class App(ctk.CTkFrame):
         )
 
         threats = self.mon.get_active_threats()
-        for idx, a in enumerate(threats[:200]):
-            self.threat_tree.insert(
-                "", "end", iid=f"th-{idx}",
-                values=(a.get("timestamp", ""), a.get("severity", ""),
-                        a.get("category", ""), a.get("title", "")),
-                tags=(a.get("severity", ""),),
-            )
+        self._threat_rows = {f"th-{id(a)}": a for a in threats[:200]}
+        sync_rows(self.threat_tree, [
+            (iid, (a.get("timestamp", ""), a.get("severity", ""),
+                   a.get("category", ""), a.get("title", "")),
+             (a.get("severity", ""),))
+            for iid, a in self._threat_rows.items()
+        ])
         self.threat_tree.tag_configure("HIGH", foreground="#FF4444")
         self.threat_tree.tag_configure("WARN", foreground="#FFA500")
         self.threat_tree.tag_configure("INFO", foreground="#90EE90")
@@ -3754,22 +3745,8 @@ class App(ctk.CTkFrame):
         self._show_triage_dialog(alert, result)
 
     def _alert_for_tree_item(self, item_id: str) -> "dict | None":
-        """Look up the alert dict whose tree-row id is ``item_id``.
-
-        Mirrors the index logic in ``show_alert_details``: the tree is
-        populated from a filtered slice of ``self.mon.alerts`` (reversed,
-        last 800), so we recover the alert by extracting the filtered index
-        from the iid (format ``"a-<idx>"``).
-        """
-        try:
-            idx = int(item_id.split("-")[1])
-        except (ValueError, IndexError):
-            return None
-        recent = list(reversed(self.mon.snapshot_alerts()[-800:]))
-        filtered = [a for a in recent if self.alert_passes_filter(a)]
-        if 0 <= idx < len(filtered):
-            return filtered[idx]
-        return None
+        """Return the alert shown in table row ``item_id``, or None."""
+        return self._alert_rows.get(item_id)
 
     def _show_triage_dialog(self, alert: dict, result: "_ai.TriageResult") -> None:
         """Render the triage result in a small CTkToplevel dialog."""

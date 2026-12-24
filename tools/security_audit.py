@@ -32,6 +32,7 @@ except ImportError:
     from tkinter import ttk
 
 from tools._common.exceptions import narrow_excepts
+from tools._common.fast_procs import list_processes
 from tools._common.logging import get_logger
 
 TOOL_NAME = "Security Audit"
@@ -77,6 +78,14 @@ SAFE_PROCESS_PATHS = [
     "\\microsoft\\", "\\windows defender\\", "\\windows\\system32\\",
     "\\program files\\", "\\program files (x86)\\",
 ]
+
+def _process_owner(pid: int) -> str:
+    """Return the account a process runs under, or '' when Windows does not tell."""
+    try:
+        return psutil.Process(pid).username()
+    except (psutil.Error, OSError):
+        return ""
+
 
 def _is_suspicious_path(p: str) -> bool:
     if not p:
@@ -384,13 +393,11 @@ class SecurityAuditEngine:
         checked_exes = set()
         suspicious_count = 0
 
-        for proc in psutil.process_iter(['pid', 'name', 'exe', 'username', 'create_time']):
+        for proc in list_processes():
             try:
-                info = proc.info
-                name = (info.get('name') or '').lower()
-                exe = info.get('exe') or ''
-                username = info.get('username') or ''
-                pid = info.get('pid', 0)
+                name = proc.name.lower()
+                exe = proc.exe
+                pid = proc.pid
 
                 if not exe or pid <= 4:
                     continue
@@ -402,7 +409,7 @@ class SecurityAuditEngine:
                     if actual != expected and not actual.endswith("\\" + name):
                         findings.append(Finding("processes", "CRITICAL",
                             f"⚠️ FAKE SYSTEM PROCESS: {name} (PID {pid})",
-                            f"Expected: {expected}\nActual: {exe}\nUser: {username}\n"
+                            f"Expected: {expected}\nActual: {exe}\nUser: {_process_owner(pid)}\n"
                             "This process is impersonating a Windows system process!",
                             "IMMEDIATELY investigate. This is a strong indicator of malware."))
                         continue
@@ -412,8 +419,8 @@ class SecurityAuditEngine:
                     suspicious_count += 1
                     if suspicious_count <= 30:  # cap findings
                         findings.append(Finding("processes", "WARN",
-                            f"Process from suspicious path: {info.get('name', name)}",
-                            f"PID: {pid}\nPath: {exe}\nUser: {username}",
+                            f"Process from suspicious path: {proc.name}",
+                            f"PID: {pid}\nPath: {exe}\nUser: {_process_owner(pid)}",
                             "Investigate if this process is legitimate."))
 
                 # Check digital signature for suspicious processes (rate limited)
@@ -453,17 +460,14 @@ class SecurityAuditEngine:
         # Listening ports — deduplicate by port+process (IPv4/IPv6 share same port)
         listeners = []
         seen_ports = {}  # port -> (pname, pid, addresses)
+        proc_names = {p.pid: p.name for p in list_processes()}
         try:
             for conn in psutil.net_connections(kind='inet'):
                 if conn.status == 'LISTEN':
                     port = conn.laddr.port
                     addr = conn.laddr.ip
                     pid = conn.pid
-                    pname = ""
-                    try:
-                        pname = psutil.Process(pid).name() if pid else "unknown"
-                    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
-                        pname = f"PID {pid}"
+                    pname = proc_names.get(pid, f"PID {pid}") if pid else "unknown"
 
                     listeners.append((port, addr, pname, pid))
                     key = (port, pname)

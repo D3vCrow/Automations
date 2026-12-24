@@ -405,12 +405,11 @@ def run_tool():
     win.resizable(True, True)
     win.grab_set()
 
-    # ── detect hardware once (actually tests each encoder) ───────────────────
-    gpu_options, gpu_label_to_key, hevc_ok, best_gpu_key = _probe_hardware()
-    audio_devices = _detect_audio_devices()
-
-    best_gpu_label = next((g for g in gpu_options
-                           if gpu_label_to_key.get(g) == best_gpu_key), gpu_options[0])
+    # Filled by _show_hardware: the encoder tests take seconds, so they run in
+    # the background after the window is up. Recording waits for them.
+    CHECKING = "Checking your graphics card…"
+    gpu_label_to_key = {}
+    hevc_ok = set()
 
     # ── variables ────────────────────────────────────────────────────────────
     output_dir_var    = ctk.StringVar(value=str(get_path(
@@ -418,14 +417,14 @@ def run_tool():
     fps_var           = ctk.IntVar(value=60)
     crf_var           = ctk.IntVar(value=23)
     resolution_var    = ctk.StringVar(value="Native (your screen)")
-    gpu_var           = ctk.StringVar(value=best_gpu_label)
+    gpu_var           = ctk.StringVar(value=CHECKING)
     speed_var         = ctk.StringVar(value="Ultrafast")
     codec_var         = ctk.StringVar(value="H.264  (most compatible)")
     color_range_var   = ctk.StringVar(value="Full Range  (recommended for PC / Gaming)")
     chroma_var        = ctk.StringVar(value="4:2:0  (standard — widest compatibility)")
     bit_depth_var     = ctk.StringVar(value="8-bit")
     capture_audio_var = ctk.BooleanVar(value=True)
-    audio_device_var  = ctk.StringVar(value=audio_devices[0] if audio_devices else "")
+    audio_device_var  = ctk.StringVar(value="")
 
     recording_proc    = None
     record_start_time = None
@@ -821,7 +820,7 @@ def run_tool():
 
     r = _row(vs)
     _label(r, "GPU / Encoder:")
-    gpu_menu = ctk.CTkOptionMenu(r, variable=gpu_var, values=gpu_options, width=320)
+    gpu_menu = ctk.CTkOptionMenu(r, variable=gpu_var, values=[CHECKING], width=320)
     gpu_menu.pack(side="left")
     _lockable_widgets.append(gpu_menu)
     _hint(vs, "GPU encoders (NVIDIA/AMD) offload encoding to your graphics card — minimal CPU impact while gaming.\n"
@@ -913,16 +912,20 @@ def run_tool():
 
     r = _row(aus)
     _label(r, "Audio Device:")
-    if audio_devices:
-        aud_menu = ctk.CTkOptionMenu(r, variable=audio_device_var,
-                                     values=audio_devices, width=380)
-        aud_menu.pack(side="left")
-        _lockable_widgets.append(aud_menu)
-        _hint(aus, "Select your microphone or headset.\n"
-                   "For in-game / desktop audio (what you hear): enable 'Stereo Mix' in Windows Sound Settings "
-                   "→ Recording devices → right-click → Show Disabled Devices.")
-    else:
-        ctk.CTkLabel(r, text="No audio devices found.", text_color="#FF6B6B").pack(side="left")
+    audio_row = r
+
+    def _show_audio_devices(audio_devices):
+        if audio_devices:
+            audio_device_var.set(audio_devices[0])
+            aud_menu = ctk.CTkOptionMenu(audio_row, variable=audio_device_var,
+                                         values=audio_devices, width=380)
+            aud_menu.pack(side="left")
+            _lockable_widgets.append(aud_menu)
+            _hint(aus, "Select your microphone or headset.\n"
+                       "For in-game / desktop audio (what you hear): enable 'Stereo Mix' in Windows Sound Settings "
+                       "→ Recording devices → right-click → Show Disabled Devices.")
+        else:
+            ctk.CTkLabel(audio_row, text="No audio devices found.", text_color="#FF6B6B").pack(side="left")
 
     # ── Record Controls ───────────────────────────────────────────────────────
     ctrl = ctk.CTkFrame(rt, fg_color="#1e1e1e", corner_radius=10)
@@ -1788,3 +1791,32 @@ def run_tool():
         win.destroy()
 
     win.protocol("WM_DELETE_WINDOW", on_close)
+
+    # ── Hardware check, now that the window is up
+    def _show_hardware(gpu_options, label_to_key, hevc, best_gpu_key, audio_devices):
+        gpu_label_to_key.update(label_to_key)
+        hevc_ok.update(hevc)
+        gpu_menu.configure(values=gpu_options)
+        gpu_var.set(next((g for g in gpu_options
+                          if label_to_key.get(g) == best_gpu_key), gpu_options[0]))
+        _show_audio_devices(audio_devices)
+        start_rec_btn.configure(state="normal")
+        set_status("Ready")
+
+    found = []
+
+    def _check_hardware():
+        found.append((*_probe_hardware(), _detect_audio_devices()))
+
+    def _await_hardware():
+        # Polled from the window: without FFmpeg the check can finish before the
+        # main loop runs, and a call from the thread would then be lost.
+        if found:
+            _show_hardware(*found[0])
+        else:
+            win.after(100, _await_hardware)
+
+    start_rec_btn.configure(state="disabled")
+    set_status(CHECKING)
+    threading.Thread(target=_check_hardware, daemon=True).start()
+    _await_hardware()

@@ -29,6 +29,7 @@ import customtkinter as ctk
 import psutil
 
 from tools._common.exceptions import narrow_excepts
+from tools._common.fast_walk import walk_files
 from tools._common.logging import get_logger
 from tools._common.threadsafe import BoundedDeque, safe_after
 
@@ -65,7 +66,7 @@ def format_date(timestamp: float) -> str:
 
 def get_folder_size(folder_path: str, progress_callback=None) -> Tuple[int, int, float, float, float]:
     """
-    Calculate folder size and statistics using iterative os.walk.
+    Calculate folder size and statistics (see ``_common.fast_walk``).
     Returns: (total_size, file_count, created_time, modified_time, accessed_time)
     """
     total_size = 0
@@ -74,26 +75,17 @@ def get_folder_size(folder_path: str, progress_callback=None) -> Tuple[int, int,
     modified_time = 0
     accessed_time = 0
 
-    for dirpath, dirnames, filenames in os.walk(folder_path):
-        # Skip hidden directories
-        dirnames[:] = [d for d in dirnames if not d.startswith('.')]
+    # Hidden directories (leading dot) are left out.
+    for _entry, st in walk_files(folder_path, skip_dir=lambda name: name.startswith('.')):
+        total_size += st.st_size
+        file_count += 1
 
-        for filename in filenames:
-            filepath = os.path.join(dirpath, filename)
-            try:
-                stat = os.stat(filepath)
-                total_size += stat.st_size
-                file_count += 1
+        created_time = min(created_time, st.st_ctime)
+        modified_time = max(modified_time, st.st_mtime)
+        accessed_time = max(accessed_time, st.st_atime)
 
-                created_time = min(created_time, stat.st_ctime)
-                modified_time = max(modified_time, stat.st_mtime)
-                accessed_time = max(accessed_time, stat.st_atime)
-
-                if progress_callback and file_count % 100 == 0:
-                    progress_callback(file_count)
-
-            except (OSError, PermissionError):
-                continue
+        if progress_callback and file_count % 100 == 0:
+            progress_callback(file_count)
 
     if created_time == float('inf'):
         created_time = 0

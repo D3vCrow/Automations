@@ -38,6 +38,7 @@ from tools._common.verdict import (
     enforce_confidence_floor,
 )
 from tools._common import ui_theme
+from tools._common.tree_sync import sync_rows
 
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
@@ -1474,6 +1475,11 @@ class App(AppBase):
 
         self.running = True
         self.work_q: "queue.Queue[str]" = queue.Queue()
+        self._sampling = False  # a check is waiting or running
+        # DNS servers change rarely; ask Windows every 15 s, not on every check.
+        self._dns_cache: Tuple[float, List[str]] = (0.0, [])
+        # Event table row id -> the event that row shows.
+        self._event_rows: Dict[str, Any] = {}
 
         self.interval_ms = tk.IntVar(value=3000)
         self.ping_timeout_ms = tk.IntVar(value=1500)
@@ -1493,14 +1499,12 @@ class App(AppBase):
         self.thresh_elevated = tk.IntVar(value=200)
         self.thresh_high = tk.IntVar(value=400)
 
-        gw = get_default_gateway() or ""
-        ip, ifname = get_default_route_interface_ip()
-        dns = get_dns_servers()
-
-        self.gateway = tk.StringVar(value=gw)
-        self.localip = tk.StringVar(value=ip)
-        self.iface = tk.StringVar(value=ifname)
-        self.dns_text = tk.StringVar(value=", ".join(dns) if dns else "")
+        # Filled in by _await_network; asking Windows takes a second or more.
+        self.gateway = tk.StringVar(value="")
+        self.localip = tk.StringVar(value="")
+        self.iface = tk.StringVar(value="")
+        self.dns_text = tk.StringVar(value="")
+        self._network_facts: Optional[Tuple[str, str, str, List[str]]] = None
 
         self.target1 = tk.StringVar(value="8.8.8.8")
         self.target2 = tk.StringVar(value="1.1.1.1")
@@ -1514,14 +1518,40 @@ class App(AppBase):
         self.filter_category = tk.StringVar(value="ALL")
         self.filter_severity = tk.StringVar(value="ALL")
 
+        self._build_ui()
+
+        threading.Thread(target=self._worker_loop, daemon=True).start()
+        # Monitoring starts as soon as the network lookup is back
+        threading.Thread(target=self._detect_network, daemon=True).start()
+        self.after(50, self._await_network)
+        # Wi-Fi analyzer auto-refresh
+        self.after(20000, self._wifi_auto_refresh)
+
+    def _detect_network(self):
+        """Look up gateway, local IP, interface and DNS (background thread)."""
+        gw = get_default_gateway() or ""
+        ip, ifname = get_default_route_interface_ip()
+        self._network_facts = (gw, ip, ifname, get_dns_servers())
+
+    def _await_network(self):
+        """Show the network facts once they are known, then start monitoring."""
+        if self._network_facts is None:
+            self.after(50, self._await_network)
+            return
+        gw, ip, ifname, dns = self._network_facts
+        for var, value in ((self.gateway, gw), (self.localip, ip),
+                           (self.iface, ifname), (self.dns_text, ", ".join(dns))):
+            if not var.get().strip():  # keep anything typed in the meantime
+                var.set(value)
+
         # Set initial baseline if we have network info
         if gw or dns:
             self.engine.set_baseline(gw, dns, ip)
-        
+
         # Log startup event
         self.engine.log_event(
-            "INFO", 
-            "CONFIG", 
+            "INFO",
+            "CONFIG",
             "Network Monitor Started",
             {
                 "gateway": gw,
@@ -1532,14 +1562,7 @@ class App(AppBase):
                 "monitoring_interval_ms": 2000
             }
         )
-
-        self._build_ui()
-
-        threading.Thread(target=self._worker_loop, daemon=True).start()
-        # Start monitoring immediately
-        self.after(100, self.tick)
-        # Wi-Fi analyzer auto-refresh
-        self.after(20000, self._wifi_auto_refresh)
+        self.tick()
 
     def _build_ui(self):
         # --- Top bar: single compact row with essential info ---
@@ -1566,7 +1589,8 @@ class App(AppBase):
         # --- Plain-language verdict banner (the single top-line answer) ---
         self._build_verdict_banner()
 
-        nb = ctk.CTkTabview(self)
+        # Fill a table the moment its tab opens instead of at the next timer tick.
+        nb = self.nb = ctk.CTkTabview(self, command=self._refresh_open_table)
         nb.pack(fill="both", expand=True, padx=10, pady=(0, 10))
 
         self.tab_overview = nb.add("Overview")
@@ -2601,10 +2625,11 @@ class App(AppBase):
             "ping_timeout_ms": int(self.ping_timeout_ms.get()),
         }
 
-        try:
+        # A check can take longer than the timer (during an outage), so never
+        # queue a second one: old checks would pile up and report late.
+        if not self._sampling:
+            self._sampling = True
             self.work_q.put_nowait(("sample", sample_params))
-        except (queue.Full, TypeError):
-            pass
 
         # Sync latency thresholds to engine
         self.engine.thresh_elevated = self.thresh_elevated.get()
@@ -2621,8 +2646,7 @@ class App(AppBase):
         self._refresh_counter += 1
         
         if self._refresh_counter % 5 == 0:
-            self.refresh_incidents()
-            self.refresh_events()
+            self._refresh_open_table()
         if self._refresh_counter % 10 == 0:
             self.refresh_diagnostics()
 
@@ -2646,6 +2670,22 @@ class App(AppBase):
 
         self.after(interval, self.tick)
 
+    def _refresh_open_table(self):
+        """Refresh the incidents or events table, whichever is on screen."""
+        tab = self.nb.get()
+        if tab.startswith("Incidents"):
+            self.refresh_incidents()
+        elif tab.startswith("Events"):
+            self.refresh_events()
+
+    def _dns_servers(self) -> List[str]:
+        """Return the DNS servers, asking Windows at most every 15 s (worker thread)."""
+        checked, servers = self._dns_cache
+        if not servers or time.monotonic() - checked > 15:
+            servers = get_dns_servers()
+            self._dns_cache = (time.monotonic(), servers)
+        return servers
+
     def _worker_loop(self):
         while self.running:
             try:
@@ -2658,12 +2698,14 @@ class App(AppBase):
                     self._do_sample(job[1])
                 except (OSError, ValueError, KeyError, AttributeError) as e:
                     self.engine.log_event("WARN", "DEGRADED", "Sampling error", {"error": str(e)})
+                finally:
+                    self._sampling = False
 
     def _do_sample(self, params: Dict[str, Any]):
         local_ip, ifname = get_default_route_interface_ip()
         gw = get_default_gateway() or params["gateway"]
 
-        dns = get_dns_servers()
+        dns = self._dns_servers()
         dns_server_for_test = dns[0] if dns else (gw if gw else None)
 
         wifi = netsh_wlan_info()
@@ -2961,9 +3003,6 @@ class App(AppBase):
         self._update_live_chart()
 
     def refresh_incidents(self):
-        for i in self.inc_tree.get_children():
-            self.inc_tree.delete(i)
-
         fc = self.filter_category.get()
         fs = self.filter_severity.get()
         incidents = list(self.engine.incidents.snapshot())
@@ -2971,6 +3010,7 @@ class App(AppBase):
         # newest first
         incidents.reverse()
 
+        rows = []
         for inc in incidents[:1200]:
             if fc != "ALL" and inc.category != fc:
                 continue
@@ -2993,13 +3033,12 @@ class App(AppBase):
             if not inc.end_time:
                 tags.append("open")
 
-            self.inc_tree.insert(
-                "",
-                "end",
-                iid=f"inc-{inc.id}",
-                values=(inc.start_time, end, dur, inc.severity, inc.category, inc.cause),
-                tags=tags,
-            )
+            rows.append((
+                f"inc-{inc.id}",
+                (inc.start_time, end, dur, inc.severity, inc.category, inc.cause),
+                tags,
+            ))
+        sync_rows(self.inc_tree, rows)
 
     def show_incident_details(self):
         sel = self.inc_tree.selection()
@@ -3182,15 +3221,14 @@ Duration: {inc.duration or 'Still ongoing'}
         return friendly
 
     def refresh_events(self):
-        for i in self.event_tree.get_children():
-            self.event_tree.delete(i)
-
         fc = self.filter_category.get()
         fs = self.filter_severity.get()
         events = list(self.engine.events.snapshot())
         events.reverse()
 
-        for idx, e in enumerate(events[:1200]):
+        rows = []
+        self._event_rows = {}
+        for e in events[:1200]:
             if fc != "ALL" and e.category != fc:
                 continue
             if fs != "ALL" and e.severity != fs:
@@ -3204,18 +3242,18 @@ Duration: {inc.duration or 'Still ongoing'}
                 tags.append("info")
             if e.category == "SECURITY":
                 tags.append("security")
-            self.event_tree.insert("", "end", iid=f"e-{idx}", values=(e.timestamp, e.severity, e.category, e.title), tags=tags)
+            iid = f"e-{id(e)}"  # the live event object: same event, same id
+            self._event_rows[iid] = e
+            rows.append((iid, (e.timestamp, e.severity, e.category, e.title), tags))
+        sync_rows(self.event_tree, rows)
 
     def show_event_details(self):
         sel = self.event_tree.selection()
         if not sel:
             return
-        iid = sel[0]
-        idx = int(iid.split("-")[1])
-        recent = list(reversed(self.engine.events.snapshot()[-1600:]))
-        if idx < 0 or idx >= len(recent):
+        e = self._event_rows.get(sel[0])
+        if e is None:
             return
-        e = recent[idx]
         text = json.dumps(asdict(e), indent=2, ensure_ascii=False)
         self.event_details.configure(state="normal")
         self.event_details.delete("1.0", "end")

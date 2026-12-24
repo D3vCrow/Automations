@@ -44,6 +44,7 @@ except ImportError:
     _HAS_SEND2TRASH = False
 
 from tools._common.exceptions import narrow_excepts
+from tools._common.fast_walk import dir_size, first_symlink
 from tools._common.logging import get_logger
 from tools._common.threadsafe import safe_after
 
@@ -88,21 +89,13 @@ def _log_struct(event: str, **fields) -> None:
 def _tree_has_symlink(root_path: str) -> Optional[str]:
     """Return the first symlink found anywhere under ``root_path``, or None.
 
-    Uses ``os.walk(followlinks=False)`` so the walk never crosses a symlink.
-    We check both directory and file entries at every level because a
-    symlink that points outside ``root_path`` would otherwise allow an
-    ``rmtree``/``send2trash`` call to affect state beyond the intended
-    target. Returns the absolute path of the first offender for logging.
+    The walk never crosses a symlink. We check both directory and file
+    entries at every level because a symlink that points outside
+    ``root_path`` would otherwise allow an ``rmtree``/``send2trash`` call to
+    affect state beyond the intended target. Returns the absolute path of
+    the first offender for logging.
     """
-    try:
-        for dirpath, dirnames, filenames in os.walk(root_path, followlinks=False):
-            for name in dirnames + filenames:
-                full = os.path.join(dirpath, name)
-                if os.path.islink(full):
-                    return full
-    except OSError:
-        pass
-    return None
+    return first_symlink(root_path)
 
 
 # ──────────────────────────────────────────────
@@ -140,17 +133,7 @@ def format_size(n: int) -> str:
 
 
 def _dir_size(path: str) -> int:
-    total = 0
-    try:
-        for root, dirs, files in os.walk(path):
-            for f in files:
-                try:
-                    total += os.path.getsize(os.path.join(root, f))
-                except OSError:
-                    pass
-    except OSError:
-        pass
-    return total
+    return dir_size(path)
 
 
 def _delete_dir_contents(

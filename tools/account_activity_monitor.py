@@ -17,7 +17,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import List, Dict, Tuple, Optional, Set
 
+from tools._common.fast_procs import list_processes
 from tools._common.threadsafe import BoundedDeque
+from tools._common.ui_fast import fast_label
 
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
@@ -951,21 +953,18 @@ class ActivityMonitorEngine:
                 "splashtop": "Splashtop",
                 "remotepc": "RemotePC",
             }
-            for proc in psutil.process_iter(['name', 'exe']):
-                try:
-                    pname = proc.info['name'].lower()
-                    for key, label in remote_tools.items():
-                        if key in pname:
-                            findings.append({
-                                "category": "Remote Access",
-                                "severity": "WARNING",
-                                "title": f"{label} is RUNNING",
-                                "detail": f"Process: {proc.info['name']}\n"
-                                          f"Path: {proc.info.get('exe', 'Unknown')}",
-                                "icon": "⚠",
-                            })
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    continue
+            for proc in list_processes():
+                pname = proc.name.lower()
+                for key, label in remote_tools.items():
+                    if key in pname:
+                        findings.append({
+                            "category": "Remote Access",
+                            "severity": "WARNING",
+                            "title": f"{label} is RUNNING",
+                            "detail": f"Process: {proc.name}\n"
+                                      f"Path: {proc.exe or 'Unknown'}",
+                            "icon": "⚠",
+                        })
 
         return findings
 
@@ -1266,6 +1265,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         self._live_paused = False
         self._live_counter = 0
         self._poll_interval = 5000  # ms
+        self._live_queued = False  # a live check is waiting or running
         self._active_categories: Set[str] = set(ALL_CATEGORIES)
         self._active_severities: Set[str] = {"CRITICAL", "WARNING", "INFO"}
         # Guards _active_categories / _active_severities against UI-toggle
@@ -1463,6 +1463,9 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                          font=("Segoe UI", 12)).pack(pady=20)
             return
 
+        # Keep the panel off screen while it fills: one layout pass, not hundreds.
+        self._spy_results_frame.pack_forget()
+
         # Count severities
         crits = sum(1 for f in findings if f["severity"] == "CRITICAL")
         warns = sum(1 for f in findings if f["severity"] == "WARNING")
@@ -1516,25 +1519,20 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                          font=("Segoe UI", 12, "bold")).pack(side="left")
 
             # Findings in this category
-            for finding in cat_findings:
-                row = ctk.CTkFrame(cat_frame, fg_color="transparent")
-                row.pack(fill="x", padx=10, pady=2)
-
+            rows = tk.Frame(cat_frame, bg=CARD_BG)
+            rows.pack(fill="x", padx=10, pady=2)
+            rows.columnconfigure(1, weight=1)
+            for i, finding in enumerate(cat_findings):
                 sev_color = SEV_COLORS.get(finding["severity"], C_WHITE)
                 icon = finding.get("icon", "•")
 
-                ctk.CTkLabel(row, text=icon, font=("Segoe UI", 10),
-                             width=25).pack(side="left")
-                ctk.CTkLabel(row, text=finding["title"],
-                             font=("Segoe UI", 10, "bold"),
-                             text_color=sev_color).pack(side="left", padx=(0, 8))
+                fast_label(rows, icon, 10).grid(row=2 * i, column=0, padx=(4, 8), pady=(6, 0))
+                fast_label(rows, finding["title"], 10, color=sev_color, bold=True
+                           ).grid(row=2 * i, column=1, sticky="w", pady=(6, 0))
 
                 if finding.get("detail"):
-                    detail_row = ctk.CTkFrame(cat_frame, fg_color="transparent")
-                    detail_row.pack(fill="x", padx=(45, 10), pady=(0, 2))
-                    ctk.CTkLabel(detail_row, text=finding["detail"],
-                                 font=("Segoe UI", 9), text_color="#999999",
-                                 wraplength=700, justify="left").pack(anchor="w")
+                    fast_label(rows, finding["detail"], 9, color="#999999", wraplength=700
+                               ).grid(row=2 * i + 1, column=1, sticky="w", padx=(10, 0))
 
             # Pad bottom
             ctk.CTkLabel(cat_frame, text="", font=("Segoe UI", 2)).pack()
@@ -1559,6 +1557,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                           command=lambda logs=log_names: self._fix_log_sizes(logs)
                           ).pack(padx=10, pady=(0, 8))
 
+        self._spy_results_frame.pack(fill="x")
         self._spy_status.configure(
             text=f"Done — {crits} critical, {warns} warnings, {infos} info")
 
@@ -1605,6 +1604,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         """Build account cards."""
         for w in self._accounts_frame.winfo_children():
             w.destroy()
+        self._accounts_frame.pack_forget()  # one layout pass when it comes back
 
         for acc in accounts:
             # Determine if this is a notable account
@@ -1668,15 +1668,15 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                 col_idx = (i % 2) * 2
                 lbl_color = "#555555" if dim else C_GRAY
                 val_color = "#555555" if dim else C_WHITE
-                ctk.CTkLabel(details, text=f"{label}:", font=("Segoe UI", 9, "bold"),
-                             text_color=lbl_color, width=90, anchor="w"
-                             ).grid(row=row_idx, column=col_idx, padx=(0, 4), pady=1, sticky="w")
-                ctk.CTkLabel(details, text=str(value)[:120], font=("Segoe UI", 9),
-                             text_color=val_color
-                             ).grid(row=row_idx, column=col_idx + 1, padx=(0, 20), pady=1, sticky="w")
+                fast_label(details, f"{label}:", 9, color=lbl_color, bg=CARD_BG, bold=True
+                           ).grid(row=row_idx, column=col_idx, padx=(0, 10), pady=4, sticky="w")
+                fast_label(details, str(value)[:120], 9, color=val_color, bg=CARD_BG
+                           ).grid(row=row_idx, column=col_idx + 1, padx=(0, 20), pady=4, sticky="w")
 
             for c in range(4):
-                details.columnconfigure(c, weight=1 if c % 2 else 0)
+                details.columnconfigure(c, weight=1 if c % 2 else 0, minsize=0 if c % 2 else 90)
+
+        self._accounts_frame.pack(fill="x", before=self._acct_hist_frame)
 
     def _populate_account_history(self, events: List):
         """Show account-related events from Security log."""
@@ -2161,7 +2161,8 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
     def _start_live_poll(self):
         if not self.running:
             return
-        if not self._live_paused:
+        if not self._live_paused and not self._live_queued:
+            self._live_queued = True
             cats, _ = self._snapshot_filters()
             self.work_q.put_nowait(("live", cats))
         self.after(self._poll_interval, self._start_live_poll)
@@ -2245,7 +2246,10 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                     self.result_q.put(("historical", events))
                 elif job[0] == "live":
                     cats = job[1]
-                    events = self.engine.query_new_events(cats)
+                    try:
+                        events = self.engine.query_new_events(cats)
+                    finally:
+                        self._live_queued = False
                     if events:
                         self.result_q.put(("live", events))
                 elif job[0] == "spy_check":
