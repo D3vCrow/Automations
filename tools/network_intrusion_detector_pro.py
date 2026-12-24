@@ -53,6 +53,7 @@ from tools._common.tree_sync import sync_rows
 from tools._common.tk_vars import read_int
 from tools._common.alert_store import BackgroundAlertStore
 from tools._common.atomic_io import atomic_write_json, read_json, sweep_stale_tmp
+from tools._common.paths import data_dir
 from tools._common.verdict import (
     Verdict,
     VerdictState,
@@ -379,7 +380,7 @@ def classify_connection(ip: str, port: int, org: str, country: str, trusted_ips:
 # IP Reputation Checker  (VirusTotal + AbuseIPDB)
 # ─────────────────────────────────────────────────────────────────────────────
 
-_API_KEYS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nid_api_keys.json")
+_API_KEYS_PATH = str(data_dir() / "nid_api_keys.json")
 
 # Reputation indicators used in the connections table REP column
 REP_CLEAN      = "✓"
@@ -2336,9 +2337,7 @@ class App(ctk.CTkFrame):
         parent.attributes("-topmost", True)
         parent.after(100, lambda: parent.attributes("-topmost", False))
 
-        self.state_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "nid_state.json"
-        )
+        self.state_path = str(data_dir() / "nid_state.json")
         self.mon = NetworkMonitor(self.state_path)
 
         self.running = True

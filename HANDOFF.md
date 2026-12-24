@@ -130,6 +130,11 @@ cd portable\build
 # Build a specific tool
 python -m PyInstaller --clean --noconfirm ToolName.spec --distpath ..\dist
 
+# The build environment needs the optional packages too. PyInstaller leaves out
+# what it cannot find, without an error: no watchdog = no file monitor in the
+# Intrusion Detector, no scapy = no packet capture.
+# Several builds at once: give each its own --workpath and PYINSTALLER_CONFIG_DIR.
+
 # Spec file template (see existing specs for reference)
 # Key settings:
 #   console=False (no console window)
@@ -149,6 +154,11 @@ guard fails CI if duplicate sources reappear there.
 ---
 
 ## State & Data Files
+
+In a portable EXE these files live in `toolbox_data/` next to the EXE (or in
+`%LOCALAPPDATA%\toolbox\data` when that place is read-only). Tools must ask
+`tools._common.paths.data_dir()` for the folder: an EXE runs from a temporary
+folder that is deleted when it closes, so a path built from `__file__` loses the data.
 
 | File | Location | Tool | Purpose |
 |------|----------|------|---------|

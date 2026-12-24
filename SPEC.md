@@ -139,10 +139,10 @@ Every tool in `tools/` must expose:
 ## Portable Deployment
 
 4 tools have portable standalone builds:
-- `Network_Stability_Monitor_Pro.exe` (~15 MB)
-- `Network_Intrusion_Detector_Pro.exe` (~22 MB)
-- `Security_Audit.exe` (~14 MB, UAC admin elevation)
-- `Account_Activity_Monitor.exe` (~14 MB, UAC admin elevation)
+- `Network_Stability_Monitor_Pro.exe` (~16 MB)
+- `Network_Intrusion_Detector_Pro.exe` (~24 MB)
+- `Security_Audit.exe` (~16 MB, UAC admin elevation)
+- `Account_Activity_Monitor.exe` (~16 MB, UAC admin elevation)
 
 Each has: PyInstaller spec file (`portable/build/*.spec`), portable
 Python launcher (`portable/*_Portable.py`), batch file wrapper
