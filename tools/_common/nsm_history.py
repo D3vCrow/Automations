@@ -44,7 +44,8 @@ def _seconds_apart(first: str, second: str) -> float:
 def load_exports(folder: Path) -> List[Incident]:
     """Return each incident of the export files once, the finished copy if there is one."""
     found: Dict[Tuple[str, str, int], Incident] = {}
-    for path in sorted(folder.glob("network_export_*.json")):
+    # Every JSON file, because exports can also be saved under another name.
+    for path in sorted(folder.glob("*.json")):
         for inc in json.loads(path.read_text(encoding="utf-8")).get("incidents", []):
             key = (inc["start_time"], inc["category"], inc["id"])
             if key not in found or (inc.get("end_time") and not found[key].get("end_time")):
