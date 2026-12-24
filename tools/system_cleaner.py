@@ -44,8 +44,9 @@ except ImportError:
     _HAS_SEND2TRASH = False
 
 from tools._common.exceptions import narrow_excepts
-from tools._common.fast_walk import dir_size, first_symlink
+from tools._common.fast_walk import dir_size, first_symlink, walk_files
 from tools._common.logging import get_logger
+from tools._common.recycle_bin import free_room
 from tools._common.threadsafe import safe_after
 
 # ──────────────────────────────────────────────
@@ -74,6 +75,10 @@ class DeleteMode(Enum):
 
 
 DEFAULT_DELETE_MODE = DeleteMode.TRASH
+
+# TEMP also holds the working files of programs that are open right now, so
+# anything touched within this time stays.
+KEEP_RECENT_SECONDS = 24 * 3600
 
 
 def _log_struct(event: str, **fields) -> None:
@@ -136,10 +141,21 @@ def _dir_size(path: str) -> int:
     return dir_size(path)
 
 
+def _newest_change(path: str) -> float:
+    """Return when *path*, or any file below it, was last created or changed."""
+    own = os.stat(path)
+    newest = max(own.st_mtime, own.st_ctime)
+    if os.path.isdir(path):
+        for _entry, st in walk_files(path):
+            newest = max(newest, st.st_mtime, st.st_ctime)
+    return newest
+
+
 def _delete_dir_contents(
     path: str,
     log_cb: Callable[[str], None],
     mode: DeleteMode = DEFAULT_DELETE_MODE,
+    keep_recent: bool = False,
 ) -> int:
     """Delete everything inside ``path`` (not the folder itself).
 
@@ -153,12 +169,16 @@ def _delete_dir_contents(
 
     * ``DRY_RUN``  — accumulate size only, do not touch disk.
     * ``TRASH``    — move each entry to the recycle bin via ``send2trash``.
+      Entries that no longer fit in the bin stay where they are, because
+      Windows would delete them for good without asking.
     * ``PERMANENT`` — unlink/rmtree with narrow per-entry error handling.
 
     Args:
         path: Absolute directory whose contents should be removed.
         log_cb: Callback that receives human-readable status lines.
         mode: Delete strategy (see :class:`DeleteMode`).
+        keep_recent: Leave entries alone that changed in the last
+            ``KEEP_RECENT_SECONDS``.
 
     Returns:
         Total bytes "freed" (in DRY_RUN, bytes that *would* be freed).
@@ -174,6 +194,9 @@ def _delete_dir_contents(
 
     freed = 0
     skipped = 0
+    recent = 0
+    no_room = 0
+    room = free_room(path) if mode is DeleteMode.TRASH else None
     try:
         entries = os.listdir(path)
     except OSError as exc:
@@ -192,9 +215,14 @@ def _delete_dir_contents(
 
         try:
             size = _dir_size(full) if os.path.isdir(full) else os.path.getsize(full)
+            is_recent = keep_recent and time.time() - _newest_change(full) < KEEP_RECENT_SECONDS
         except OSError as exc:
             skipped += 1
             _log_struct("stat_failed", path=full, errno=getattr(exc, "errno", None))
+            continue
+
+        if is_recent:
+            recent += 1
             continue
 
         if mode is DeleteMode.DRY_RUN:
@@ -213,9 +241,15 @@ def _delete_dir_contents(
                 continue
 
         if mode is DeleteMode.TRASH:
+            if room is not None and size > room:
+                no_room += 1
+                _log_struct("recycle_bin_full", path=full, bytes=size, room=room)
+                continue
             try:
                 _send2trash(full)
                 freed += size
+                if room is not None:
+                    room -= size
                 _log_struct("trashed", path=full, bytes=size)
             except OSError as exc:  # send2trash.TrashPermissionError subclasses OSError
                 skipped += 1
@@ -244,6 +278,11 @@ def _delete_dir_contents(
                 error=str(exc),
             )
 
+    if recent:
+        log_cb(f"  Kept {recent} item(s) that changed in the last 24 hours")
+    if no_room:
+        log_cb(f"  Kept {no_room} item(s) that do not fit in the Recycle Bin")
+        log_cb("  Empty the Recycle Bin first, then clean again")
     if skipped:
         log_cb(f"  Skipped {skipped} locked/protected entry(ies)")
     return freed
@@ -432,10 +471,12 @@ CATEGORIES = [
     {
         "key":     "user_temp",
         "label":   "User TEMP Folder",
-        "path":    os.path.expandvars("%TEMP%"),
+        # Not %TEMP%: a shell can point that at a folder with real work in it.
+        "path":    os.path.expandvars(r"%LOCALAPPDATA%\Temp"),
         "type":    "dir_contents",
         "admin":   False,
-        "desc":    "Temporary files created by apps and Windows",
+        "desc":    "Temporary files older than 24 hours",
+        "keep_recent": True,
         "section": "Temp & Junk Files",
     },
     {
@@ -444,7 +485,8 @@ CATEGORIES = [
         "path":    os.path.expandvars(r"%SystemRoot%\Temp"),
         "type":    "dir_contents",
         "admin":   True,
-        "desc":    "System-wide temp files -- requires Administrator",
+        "desc":    "System-wide temp files older than 24 hours -- requires Administrator",
+        "keep_recent": True,
         "section": None,
     },
     {
@@ -453,7 +495,8 @@ CATEGORIES = [
         "path":    None,
         "type":    "recycle_bin",
         "admin":   False,
-        "desc":    "Empties the Recycle Bin for all drives",
+        "desc":    "Empties the Recycle Bin for all drives -- cannot be undone",
+        "permanent": True,
         "section": None,
     },
     {
@@ -490,7 +533,8 @@ CATEGORIES = [
         "path":    None,
         "type":    "delivery_opt",
         "admin":   True,
-        "desc":    "Windows P2P update sharing files -- can grow to several GB",
+        "desc":    "Windows P2P update sharing files -- cannot be undone",
+        "permanent": True,
         "section": None,
     },
     {
@@ -499,7 +543,8 @@ CATEGORIES = [
         "path":    None,
         "type":    "event_logs",
         "admin":   True,
-        "desc":    "Application, System, Security logs -- clears with wevtutil",
+        "desc":    "Application, System, Security logs -- cannot be undone",
+        "permanent": True,
         "section": None,
     },
     # ── Browser & App Caches ──
@@ -555,7 +600,8 @@ CATEGORIES = [
         "path":    None,
         "type":    "clipboard",
         "admin":   False,
-        "desc":    "Wipes whatever is currently on the clipboard",
+        "desc":    "Wipes whatever is on the clipboard now -- cannot be undone",
+        "permanent": True,
         "section": "Quick Actions",
     },
     {
@@ -669,7 +715,8 @@ class App(ctk.CTkFrame):
                 ).pack(side="left")
 
             key  = cat["key"]
-            bvar = tk.BooleanVar(value=True)
+            # What cannot be undone is never ticked for the user.
+            bvar = tk.BooleanVar(value=not cat.get("permanent"))
             self._check_vars[key] = bvar
 
             row = ctk.CTkFrame(scroll, corner_radius=6, fg_color="#1e1e2e")
@@ -1013,23 +1060,37 @@ class App(ctk.CTkFrame):
     def _build_confirmation_body(self, selected: list, mode: DeleteMode) -> str:
         """Compose the confirmation-dialog body with per-category size + path + badge."""
         lines = [f"Clean {len(selected)} selected item(s)?", ""]
-        trash_badge = "[Recycle Bin]" if mode is DeleteMode.TRASH else "[PERMANENT]"
         for cat in selected:
+            if cat["type"] == "dns_flush":
+                badge = "[no files]"
+            elif cat.get("permanent") or mode is not DeleteMode.TRASH:
+                badge = "[PERMANENT]"
+            else:
+                badge = "[Recycle Bin]"
             key = cat["key"]
             size = self._size_cache.get(key)
             if cat["type"] in _NO_SIZE_TYPES or size is None:
                 size_txt = "n/a"
             else:
                 size_txt = format_size(size)
+                if cat.get("keep_recent"):
+                    size_txt += " in total; what changed in the last 24 hours stays"
             target = self._describe_target(cat)
-            lines.append(f"- {cat['label']}  {trash_badge}")
+            lines.append(f"- {cat['label']}  {badge}")
             lines.append(f"    size: {size_txt}")
             lines.append(f"    path: {target}")
         lines.append("")
-        if mode is DeleteMode.TRASH:
-            lines.append("Files go to the Recycle Bin and can be restored.")
-        else:
+        forever = [c["label"] for c in selected if c.get("permanent")]
+        if mode is not DeleteMode.TRASH:
             lines.append("PERMANENT delete -- this cannot be undone.")
+            return "\n".join(lines)
+        if forever:
+            lines.append(f"CANNOT BE UNDONE: {', '.join(forever)}.")
+        if any(c["type"] == "recycle_bin" for c in selected):
+            lines.append("The Recycle Bin is emptied first, with everything in it now.")
+        if len(forever) < len(selected):
+            lines.append(f"{'Other files' if forever else 'Files'} go to the Recycle Bin and can be restored. "
+                         "Their space is free only after you empty it.")
         return "\n".join(lines)
 
     def _clean_selected(self):
@@ -1053,7 +1114,11 @@ class App(ctk.CTkFrame):
             return
 
         body = self._build_confirmation_body(selected, mode)
-        if not messagebox.askyesno("Confirm Clean", body, parent=self.parent):
+        forever = any(c.get("permanent") for c in selected)
+        if not messagebox.askyesno(
+                "Confirm Clean", body, parent=self.parent,
+                icon="warning" if forever else "question",
+                default="no" if forever else "yes"):
             return
 
         self._start_worker(selected, mode)
@@ -1075,6 +1140,9 @@ class App(ctk.CTkFrame):
         self._log("  [Cancel requested -- will stop after current category]")
 
     def _start_worker(self, selected: list, mode: DeleteMode) -> None:
+        # Empty the bin before anything moves into it, so that what this run
+        # cleans can still be restored.
+        selected = sorted(selected, key=lambda c: c["type"] != "recycle_bin")
         self._cancel_flag.clear()
         self._is_cleaning = True
         self._clean_btn.configure(state="disabled", text="Cleaning...")
@@ -1090,6 +1158,7 @@ class App(ctk.CTkFrame):
 
     def _clean_worker(self, selected: list, mode: DeleteMode):
         session_freed = 0
+        moved = 0  # in the Recycle Bin: still on the disk
         cleaned_count = 0
         remaining: list = []
         for cat in selected:
@@ -1098,10 +1167,15 @@ class App(ctk.CTkFrame):
                 continue
             self._log(f"\n-- {cat['label']} --")
             freed = self._run_category_clean(cat, mode)
-            session_freed += freed
+            to_bin = mode is DeleteMode.TRASH and not cat.get("permanent")
+            if to_bin:
+                moved += freed
+            else:
+                session_freed += freed
             cleaned_count += 1
             if cat["type"] not in _NO_SIZE_TYPES:
-                label = "Would free" if mode is DeleteMode.DRY_RUN else "Freed"
+                label = ("Would clean" if mode is DeleteMode.DRY_RUN
+                         else "Moved to the Recycle Bin" if to_bin else "Freed")
                 self._log(f"  {label}: {format_size(freed)}")
 
         if mode is not DeleteMode.DRY_RUN:
@@ -1111,8 +1185,10 @@ class App(ctk.CTkFrame):
         if remaining:
             self._log(f"Cancelled. Cleaned {cleaned_count}, remaining: {', '.join(remaining)}")
         else:
-            verb = "Would free" if mode is DeleteMode.DRY_RUN else "Freed"
+            verb = "Would clean" if mode is DeleteMode.DRY_RUN else "Freed"
             self._log(f"Done! {verb} {format_size(session_freed)} this run")
+        if moved:
+            self._log(f"{format_size(moved)} is in the Recycle Bin. Empty it to free that space.")
         if mode is not DeleteMode.DRY_RUN:
             self._log(f"   Session total: {format_size(self._total_freed)}")
         self._log(f"{'=' * 45}\n")
@@ -1137,7 +1213,7 @@ class App(ctk.CTkFrame):
             if cat["admin"] and not self._is_admin:
                 log("  Skipped -- requires Administrator")
                 return 0
-            return _delete_dir_contents(cat["path"], log, mode)
+            return _delete_dir_contents(cat["path"], log, mode, cat.get("keep_recent", False))
 
         if ctype == "recycle_bin":
             size = _query_recycle_bin_size()
@@ -1613,7 +1689,7 @@ def _run_headless(mode: DeleteMode, selection: List[dict]) -> int:
             if cat["admin"] and not is_admin():
                 _cli_log("  Skipped -- requires Administrator")
                 continue
-            freed = _delete_dir_contents(cat["path"], _cli_log, mode)
+            freed = _delete_dir_contents(cat["path"], _cli_log, mode, cat.get("keep_recent", False))
         elif ctype == "firefox_cache":
             freed = 0
             for p in _resolve_firefox_cache_paths():

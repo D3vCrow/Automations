@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -23,6 +25,8 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from tools import system_cleaner  # noqa: E402
+from tools._common.recycle_bin import free_room  # noqa: E402
 from tools.system_cleaner import (  # noqa: E402
     DeleteMode,
     _delete_dir_contents,
@@ -247,3 +251,117 @@ def test_permanent_delete_emits_structured_success_log(tmp_path, capsys):
     assert events[0]["event"] == "permanent_deleted"
     assert Path(events[0]["path"]).name == "a.txt"
     assert events[0]["bytes"] == 10
+
+
+# ---------- Recycle Bin safety: nothing is lost without a clear yes ----------
+
+@pytest.fixture
+def fake_bin(monkeypatch):
+    """Record what would go to the Recycle Bin; no real file is ever moved."""
+    moved: list[str] = []
+    monkeypatch.setattr(system_cleaner, "_HAS_SEND2TRASH", True)
+    monkeypatch.setattr(system_cleaner, "_send2trash", moved.append, raising=False)
+    monkeypatch.setattr(system_cleaner, "free_room", lambda _path: None)
+    return moved
+
+
+def _age(path: Path, hours: float) -> None:
+    then = time.time() - hours * 3600
+    os.utime(path, (then, then))
+
+
+def test_items_that_do_not_fit_in_the_bin_stay(tmp_path, monkeypatch, fake_bin):
+    (tmp_path / "a_small.bin").write_bytes(b"x" * 100)
+    (tmp_path / "b_big.bin").write_bytes(b"x" * 5000)
+    (tmp_path / "c_small.bin").write_bytes(b"x" * 100)
+    (tmp_path / "d_no_room_left.bin").write_bytes(b"x" * 100)
+    monkeypatch.setattr(system_cleaner, "free_room", lambda _path: 250)
+    log: list[str] = []
+
+    freed = _delete_dir_contents(str(tmp_path), log.append, DeleteMode.TRASH)
+
+    assert [Path(p).name for p in fake_bin] == ["a_small.bin", "c_small.bin"]
+    assert freed == 200
+    assert any("Kept 2 item(s) that do not fit" in line for line in log)
+
+
+def test_drive_without_a_bin_deletes_nothing_in_trash_mode(tmp_path, monkeypatch, fake_bin):
+    (tmp_path / "a.bin").write_bytes(b"x")
+    monkeypatch.setattr(system_cleaner, "free_room", lambda _path: 0)
+    assert _delete_dir_contents(str(tmp_path), _silent_log, DeleteMode.TRASH) == 0
+    assert fake_bin == []
+
+
+def test_keep_recent_leaves_files_in_use(tmp_path, monkeypatch, fake_bin):
+    old = tmp_path / "old.txt"
+    old.write_text("x")
+    busy = tmp_path / "busy_folder"
+    busy.mkdir()
+    (busy / "working.tmp").write_text("x")
+    for path in (old, busy):
+        _age(path, 100)
+    # Windows sets the creation time, which os.utime cannot change; judge by
+    # the change time alone for this test.
+    monkeypatch.setattr(
+        system_cleaner, "_newest_change",
+        lambda p: max(f.stat().st_mtime for f in [Path(p), *Path(p).rglob("*")]))
+
+    _delete_dir_contents(str(tmp_path), _silent_log, DeleteMode.TRASH, keep_recent=True)
+    assert [Path(p).name for p in fake_bin] == ["old.txt"]
+
+    fake_bin.clear()
+    _delete_dir_contents(str(tmp_path), _silent_log, DeleteMode.TRASH)
+    assert sorted(Path(p).name for p in fake_bin) == ["busy_folder", "old.txt"]
+
+
+def test_newest_change_looks_inside_folders_and_at_creation(tmp_path):
+    folder = tmp_path / "f"
+    folder.mkdir()
+    (folder / "x").write_text("x")
+    _age(folder / "x", 100)
+    _age(folder, 100)
+    # Copied files keep an old change time but were created just now.
+    assert time.time() - system_cleaner._newest_change(str(folder)) < 60
+
+
+def test_permanent_categories_are_marked():
+    marked = {c["key"] for c in system_cleaner.CATEGORIES if c.get("permanent")}
+    by_type = {c["key"] for c in system_cleaner.CATEGORIES
+               if c["type"] in {"recycle_bin", "event_logs", "delivery_opt", "clipboard"}}
+    assert marked == by_type and len(marked) == 4
+
+
+def _confirmation(keys, mode=DeleteMode.TRASH):
+    panel = next(cls for cls in vars(system_cleaner).values()
+                 if isinstance(cls, type) and "_build_confirmation_body" in vars(cls))
+    fake = type("Fake", (), {"_size_cache": {}, "_describe_target": lambda self, cat: "somewhere"})()
+    chosen = [c for c in system_cleaner.CATEGORIES if c["key"] in keys]
+    return panel._build_confirmation_body(fake, chosen, mode)
+
+
+def test_confirmation_never_promises_restore_for_the_bin():
+    text = _confirmation({"recycle_bin"})
+    assert "CANNOT BE UNDONE: Recycle Bin." in text
+    assert "can be restored" not in text
+
+
+def test_confirmation_tells_both_when_mixed():
+    text = _confirmation({"recycle_bin", "user_temp"})
+    assert "Recycle Bin  [PERMANENT]" in text
+    assert "User TEMP Folder  [Recycle Bin]" in text
+    assert "emptied first" in text and "can be restored" in text
+
+
+def test_free_room_reads_this_pc():
+    room = free_room(os.getcwd())
+    assert room is None or room >= 0
+
+
+def test_user_temp_ignores_a_redirected_temp_variable():
+    """%TEMP% can point at a work folder; the cleaner must never follow it."""
+    code = ("from tools.system_cleaner import CATEGORIES\n"
+            "print(next(c['path'] for c in CATEGORIES if c['key'] == 'user_temp'))")
+    env = {**os.environ, "TEMP": r"D:\my work", "TMP": r"D:\my work", "LOCALAPPDATA": r"C:\Users\me\AppData\Local"}
+    out = subprocess.run([sys.executable, "-c", code], cwd=PROJECT_ROOT, env=env,
+                         capture_output=True, text=True, check=True).stdout
+    assert out.strip() == r"C:\Users\me\AppData\Local\Temp"
