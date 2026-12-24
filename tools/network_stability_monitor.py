@@ -31,6 +31,7 @@ from tools._common.config import get_bool, get_config
 from tools._common.logging import get_logger
 from tools._common.threadsafe import BoundedDeque, safe_after
 from tools._common.atomic_io import atomic_write_json, read_json, sweep_stale_tmp
+from tools._common.paths import data_dir
 from tools._common.verdict import (
     Verdict,
     VerdictState,
@@ -1557,7 +1558,7 @@ class App(AppBase):
         # Remove aggressive focus management to prevent ghost trails
         # Just set window normally without topmost tricks
         
-        self.state_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "net_stability_state.json")
+        self.state_path = str(data_dir() / "net_stability_state.json")
         self.engine = NetworkStabilityEngine(self.state_path)
 
         self.running = True

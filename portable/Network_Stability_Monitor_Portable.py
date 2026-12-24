@@ -47,6 +47,8 @@ if _missing:
 # Import the tool's App class from the canonical tools/ package
 try:
     from tools.network_stability_monitor import App
+    from tools._common.paths import data_dir
+    from tools._common.ui_theme import apply_app_theme
 except ImportError as e:
     import tkinter as tk
     from tkinter import messagebox
@@ -60,8 +62,9 @@ except ImportError as e:
     sys.exit(1)
 
 if __name__ == "__main__":
-    ctk.set_appearance_mode("dark")
-    ctk.set_default_color_theme("blue")
+    apply_app_theme()
+    if getattr(sys, "frozen", False):
+        os.chdir(data_dir())  # relative folders, such as "exports", belong there
 
     root = ctk.CTk()
     app = App(root)

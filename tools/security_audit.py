@@ -48,6 +48,7 @@ from tools._common.elevate import is_admin, restart_as_admin
 from tools._common.exceptions import narrow_excepts
 from tools._common.fast_procs import list_processes
 from tools._common.logging import get_logger
+from tools._common.paths import data_dir
 from tools._common.security_rules import (
     NEEDS_ADMIN, NOT_CHECKED, CannotCheck, hides_powershell, local_accounts, read_events,
     registry_subkeys, registry_values, risky_path, run_text, scheduled_tasks, within_days,
@@ -1119,8 +1120,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         parent.geometry("1200x750")
         parent.minsize(850, 550)
 
-        state_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                  "security_audit_state.json")
+        state_path = str(data_dir() / "security_audit_state.json")
         self.engine = SecurityAuditEngine(state_path)
 
         self.running = True
@@ -1652,7 +1652,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         filename = f"security_audit_{ts}.json"
-        export_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "exports")
+        export_dir = str(data_dir() / "exports")
         os.makedirs(export_dir, exist_ok=True)
         filepath = os.path.join(export_dir, filename)
 
