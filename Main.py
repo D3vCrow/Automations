@@ -18,18 +18,22 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 import customtkinter as ctk
 import psutil
 from tkinter import messagebox
 
+from tools._common.atomic_io import atomic_write_json, read_json
 from tools._common.logging import get_log_dir, get_logger
+from tools._common.ui_fast import run_in_steps
 
 # -------------------- Global Configuration --------------------
 BASE_DIR = Path(__file__).resolve().parent
 TOOL_FOLDER = BASE_DIR / "tools"
 FAVORITES_PATH = BASE_DIR / "favorites.json"
+TOOL_CACHE_PATH = BASE_DIR / "tool_cache.json"
+MAX_COLUMNS = 4
 
 log = get_logger("launcher")
 
@@ -128,11 +132,15 @@ def _parse_tool_metadata(path: Path) -> Optional[dict]:
     }
 
 
-def discover_tools(tool_folder: Path) -> tuple[list[dict], list[dict]]:
+def discover_tools(
+    tool_folder: Path, cache_path: Optional[Path] = None
+) -> tuple[list[dict], list[dict]]:
     """Discover tools under *tool_folder* without executing their code.
 
     Args:
         tool_folder: Directory containing tool ``.py`` files.
+        cache_path: Optional JSON file that remembers what each tool file
+            contained. A file with the same size and date is not parsed again.
 
     Returns:
         Tuple ``(tools, failures)``. ``tools`` is a list of dicts ready for
@@ -145,12 +153,26 @@ def discover_tools(tool_folder: Path) -> tuple[list[dict], list[dict]]:
     if not tool_folder.is_dir():
         return tools, failures
 
+    old_cache = read_json(cache_path, default={}) if cache_path else {}
+    if not isinstance(old_cache, dict):
+        old_cache = {}
+    cache: dict[str, dict] = {}
+
     for entry in sorted(tool_folder.iterdir()):
         if entry.is_dir():
             continue
         if entry.suffix != ".py":
             continue
         if entry.name.startswith("_"):
+            continue
+
+        st = entry.stat()
+        stamp = [st.st_mtime_ns, st.st_size]
+        known = old_cache.get(str(entry))
+        if isinstance(known, dict) and known.get("stamp") == stamp:
+            cache[str(entry)] = known
+            if known.get("meta"):
+                tools.append(dict(known["meta"]))
             continue
 
         try:
@@ -167,9 +189,18 @@ def discover_tools(tool_folder: Path) -> tuple[list[dict], list[dict]]:
                 ast.parse(entry.read_text(encoding="utf-8"), filename=str(entry))
             except SyntaxError as exc:
                 failures.append({"filename": entry.name, "error": f"SyntaxError: {exc}"})
+            else:
+                cache[str(entry)] = {"stamp": stamp, "meta": None}
             continue
 
         tools.append(meta)
+        cache[str(entry)] = {"stamp": stamp, "meta": dict(meta)}
+
+    if cache_path and cache != old_cache:
+        try:
+            atomic_write_json(cache_path, cache)
+        except OSError as exc:
+            log.warning("could not save %s: %s", cache_path, exc)
 
     return tools, failures
 
@@ -192,6 +223,10 @@ class ToolboxApp(ctk.CTk):
         self._tool_procs: dict[str, subprocess.Popen] = {}
         # Reader threads that drain each subprocess's stderr into a file
         self._reader_threads: dict[str, threading.Thread] = {}
+        # Cards are built once per tool, then only shown, hidden or moved.
+        self._cards: dict[str, ctk.CTkFrame] = {}
+        self._card_steps: Optional[Iterator[None]] = None
+        self._empty_lbl: Optional[ctk.CTkLabel] = None
 
         self._build_sidebar()
         self._build_main_content()
@@ -199,7 +234,8 @@ class ToolboxApp(ctk.CTk):
         # Initialize
         self._last_columns: Optional[int] = None
         self._resize_job: Optional[str] = None
-        self.refresh_tools()
+        # Cards come right after the window shows, when its width is known.
+        self.after(20, self.refresh_tools)
         self._start_stats_loop()
         self._start_proc_reaper()
 
@@ -335,7 +371,7 @@ class ToolboxApp(ctk.CTk):
             return 3
 
         approx_card_plus_margin = 240
-        cols = max(1, min(4, width // approx_card_plus_margin))
+        cols = max(1, min(MAX_COLUMNS, width // approx_card_plus_margin))
         return cols or 1
 
     def _on_resize(self, _event=None) -> None:
@@ -355,7 +391,7 @@ class ToolboxApp(ctk.CTk):
             except Exception:
                 pass
         self._resize_job = self.after(
-            200,
+            60,
             lambda: self._render_tools(self.search_var.get() if hasattr(self, "search_var") else ""),
         )
 
@@ -392,7 +428,7 @@ class ToolboxApp(ctk.CTk):
                 pass
 
         self._search_job = self.after(
-            300,
+            80,
             lambda: self._render_tools(self.search_var.get()),
         )
 
@@ -402,15 +438,19 @@ class ToolboxApp(ctk.CTk):
         Returns:
             A list of tool descriptor dicts.
         """
-        tools, failures = discover_tools(TOOL_FOLDER)
+        tools, failures = discover_tools(TOOL_FOLDER, TOOL_CACHE_PATH)
         self.failed_tools = failures
         for t in tools:
             t["favorite"] = t["id"] in self.favorites
         return tools
 
     def refresh_tools(self) -> None:
+        """Read the tools folder again and rebuild every card."""
         self.all_tools = self.load_tools()
-        self._render_tools()
+        for card in self._cards.values():
+            card.destroy()
+        self._cards.clear()
+        self._render_tools(self.search_var.get())
 
     # -------------------- Subprocess plumbing --------------------
     def _log_path_for(self, tool_id: str, pid: int) -> Path:
@@ -577,10 +617,7 @@ class ToolboxApp(ctk.CTk):
         self.quit()
 
     def _render_tools(self, filter_query: str = "") -> None:
-        # Clear current grid
-        for child in self.grid_frame.winfo_children():
-            child.destroy()
-
+        """Show the tools that match the search, favorites first."""
         # Build filtered list
         fq = (filter_query or "").strip().lower()
         base: list[dict] = []
@@ -617,97 +654,122 @@ class ToolboxApp(ctk.CTk):
             else:
                 self.tool_count_label.configure(text=f"{total} tools")
 
+        if self._card_steps is not None:
+            self._card_steps.close()
+
+        wanted = {t["id"] for t in filtered}
+        for tool_id, card in self._cards.items():
+            if tool_id not in wanted:
+                card.grid_remove()
+
+        columns = self._last_columns = self._get_column_count()
+        for c in range(MAX_COLUMNS):
+            self.grid_frame.grid_columnconfigure(c, weight=1 if c < columns else 0)
+
         if not filtered:
-            empty_lbl = ctk.CTkLabel(
-                self.grid_frame,
-                text="No tools match your filters.",
-                font=ctk.CTkFont(size=16, weight="bold"),
-                text_color="gray",
-            )
-            empty_lbl.pack(pady=40)
-            return
-
-        columns = self._get_column_count()
-        for c in range(columns):
-            self.grid_frame.grid_columnconfigure(c, weight=1)
-
-        for i, tool in enumerate(filtered):
-            row = i // columns
-            col = i % columns
-
-            card = ctk.CTkFrame(self.grid_frame, width=210, height=160, corner_radius=12, fg_color="#2b2b2b")
-            card.grid(row=row, column=col, padx=15, pady=15, sticky="nsew")
-            card.grid_propagate(False)
-
-            top_row = ctk.CTkFrame(card, fg_color="transparent")
-            top_row.pack(fill="x", pady=(8, 0), padx=8)
-
-            icon = get_icon(tool["name"])
-            ctk.CTkLabel(top_row, text=icon, font=ctk.CTkFont(size=30)).pack(side="left")
-
-            fav_icon = "★" if tool.get("favorite") else "☆"
-            fav_btn = ctk.CTkButton(
-                top_row,
-                text=fav_icon,
-                width=30,
-                height=26,
-                fg_color="transparent",
-                border_width=0,
-                hover_color="#444444",
-            )
-            fav_btn.pack(side="right")
-
-            def toggle_fav(t=tool, btn=fav_btn):
-                tid = t.get("id")
-                if not tid:
-                    return
-                if tid in self.favorites:
-                    self.favorites.remove(tid)
-                    t["favorite"] = False
-                    btn.configure(text="☆")
-                else:
-                    self.favorites.add(tid)
-                    t["favorite"] = True
-                    btn.configure(text="★")
-                self._save_favorites()
-                self.after(100, lambda: self._render_tools(self.search_var.get()))
-
-            fav_btn.configure(command=toggle_fav)
-
-            name_lbl = ctk.CTkLabel(
-                card,
-                text=tool["name"],
-                font=ctk.CTkFont(size=13, weight="bold"),
-                wraplength=180,
-            )
-            name_lbl.pack(pady=(2, 0), padx=10)
-
-            desc_text = tool.get("description") or tool.get("filename") or ""
-            if desc_text:
-                desc_lbl = ctk.CTkLabel(
-                    card,
-                    text=desc_text,
-                    font=ctk.CTkFont(size=10),
+            if self._empty_lbl is None:
+                self._empty_lbl = ctk.CTkLabel(
+                    self.grid_frame,
+                    text="No tools match your filters.",
+                    font=ctk.CTkFont(size=16, weight="bold"),
                     text_color="gray",
-                    wraplength=180,
-                    justify="center",
                 )
-                desc_lbl.pack(pady=(0, 4), padx=10)
+            self._empty_lbl.grid(row=0, column=0, columnspan=columns, pady=40)
+            return
+        if self._empty_lbl is not None:
+            self._empty_lbl.grid_remove()
 
-            run_btn = ctk.CTkButton(card, text="Launch", width=120, height=32, corner_radius=16,
-                                    command=lambda t=tool: self._launch_tool(t),
-                                    fg_color="transparent", border_width=2,
-                                    hover_color="#3a7ebf")
-            run_btn.pack(side="bottom", pady=(4, 8))
+        self._card_steps = self._place_cards(filtered, columns)
+        run_in_steps(self, self._card_steps)
 
-            # Hover effects — bind on the card and all its children to avoid flicker
-            def _bind_hover(widget, card_ref):
-                widget.bind("<Enter>", lambda e, c=card_ref: c.configure(fg_color="#333333"))
-                widget.bind("<Leave>", lambda e, c=card_ref: c.configure(fg_color="#2b2b2b"))
-                for child_widget in widget.winfo_children():
-                    _bind_hover(child_widget, card_ref)
+    def _place_cards(self, tools: list[dict], columns: int) -> Iterator[None]:
+        """Build missing cards, pausing after each so the window can paint, then place all.
 
-            _bind_hover(card, card)
+        Placing them together costs one layout pass; one by one costs a pass per card.
+        """
+        for tool in tools:
+            if tool["id"] not in self._cards:
+                self._cards[tool["id"]] = self._build_card(tool)
+                yield
+        for i, tool in enumerate(tools):
+            self._cards[tool["id"]].grid(
+                row=i // columns, column=i % columns, padx=15, pady=15, sticky="nsew")
+
+    def _build_card(self, tool: dict) -> ctk.CTkFrame:
+        """Build the card for one tool (icon, star, name, description, Launch)."""
+        card = ctk.CTkFrame(self.grid_frame, width=210, height=160, corner_radius=12, fg_color="#2b2b2b")
+        card.grid_propagate(False)
+
+        top_row = ctk.CTkFrame(card, fg_color="transparent")
+        top_row.pack(fill="x", pady=(8, 0), padx=8)
+
+        icon = get_icon(tool["name"])
+        ctk.CTkLabel(top_row, text=icon, font=ctk.CTkFont(size=30)).pack(side="left")
+
+        fav_icon = "★" if tool.get("favorite") else "☆"
+        fav_btn = ctk.CTkButton(
+            top_row,
+            text=fav_icon,
+            width=30,
+            height=26,
+            fg_color="transparent",
+            border_width=0,
+            hover_color="#444444",
+        )
+        fav_btn.pack(side="right")
+
+        def toggle_fav(t=tool, btn=fav_btn):
+            tid = t.get("id")
+            if not tid:
+                return
+            if tid in self.favorites:
+                self.favorites.remove(tid)
+                t["favorite"] = False
+                btn.configure(text="☆")
+            else:
+                self.favorites.add(tid)
+                t["favorite"] = True
+                btn.configure(text="★")
+            self._save_favorites()
+            self.after(100, lambda: self._render_tools(self.search_var.get()))
+
+        fav_btn.configure(command=toggle_fav)
+
+        name_lbl = ctk.CTkLabel(
+            card,
+            text=tool["name"],
+            font=ctk.CTkFont(size=13, weight="bold"),
+            wraplength=180,
+        )
+        name_lbl.pack(pady=(2, 0), padx=10)
+
+        desc_text = tool.get("description") or tool.get("filename") or ""
+        if desc_text:
+            desc_lbl = ctk.CTkLabel(
+                card,
+                text=desc_text,
+                font=ctk.CTkFont(size=10),
+                text_color="gray",
+                wraplength=180,
+                justify="center",
+            )
+            desc_lbl.pack(pady=(0, 4), padx=10)
+
+        run_btn = ctk.CTkButton(card, text="Launch", width=120, height=32, corner_radius=16,
+                                command=lambda t=tool: self._launch_tool(t),
+                                fg_color="transparent", border_width=2,
+                                hover_color="#3a7ebf")
+        run_btn.pack(side="bottom", pady=(4, 8))
+
+        # Hover effects — bind on the card and all its children to avoid flicker
+        def _bind_hover(widget, card_ref):
+            widget.bind("<Enter>", lambda e, c=card_ref: c.configure(fg_color="#333333"))
+            widget.bind("<Leave>", lambda e, c=card_ref: c.configure(fg_color="#2b2b2b"))
+            for child_widget in widget.winfo_children():
+                _bind_hover(child_widget, card_ref)
+
+        _bind_hover(card, card)
+        return card
 
     def _start_stats_loop(self) -> None:
         def poll():
