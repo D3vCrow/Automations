@@ -28,6 +28,7 @@ from datetime import datetime
 from typing import Dict, List, Optional, Tuple, Any
 
 from tools._common.config import get_bool, get_config
+from tools._common.logging import get_logger
 from tools._common.threadsafe import BoundedDeque, safe_after
 from tools._common.atomic_io import atomic_write_json, read_json, sweep_stale_tmp
 from tools._common.verdict import (
@@ -39,6 +40,7 @@ from tools._common.verdict import (
 )
 from tools._common import ui_theme
 from tools._common.tree_sync import sync_rows
+from tools._common.tk_vars import read_int
 
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
@@ -74,6 +76,8 @@ except ImportError:
     AnomalyFlags = None
 
 TOOL_NAME = "Network Stability Monitor Pro"
+
+log = get_logger("network_stability_monitor")
 
 # =========================
 # Auto Export Configuration
@@ -187,6 +191,15 @@ def ping_once(target: str, timeout_ms: int = 800) -> Tuple[bool, Optional[float]
     success = ("TTL=" in raw) or ("Reply from" in raw and "Destination host unreachable" not in raw)
     return success, rtt, raw
 
+def _has_dns_answer(raw: str) -> bool:
+    """Tell whether nslookup got an address back.
+
+    It prints the DNS server's own address first, also when that server is
+    dead. The answer comes after the ``Name:`` line.
+    """
+    _, found, answer = raw.partition("Name:")
+    return bool(found) and bool(re.search(r"\d+\.\d+\.\d+\.\d+|[0-9a-f]*:[0-9a-f:]+", answer, re.IGNORECASE))
+
 def nslookup(domain: str, server: Optional[str], timeout_s: int = 4) -> Tuple[str, str]:
     """
     Returns (dns_state, raw)
@@ -199,7 +212,7 @@ def nslookup(domain: str, server: Optional[str], timeout_s: int = 4) -> Tuple[st
     raw = out + ("\n" + err if err else "")
     low = raw.lower()
 
-    has_ip = len(parse_ipv4(raw)) > 0
+    has_ip = _has_dns_answer(raw)
     has_timeout = "timed out" in low
     has_nxdomain = ("non-existent" in low) or ("can't find" in low)
 
@@ -736,7 +749,7 @@ class NetworkStabilityEngine:
         self._bssid_change_warned: bool = False
 
         # incident tracking
-        self._next_incident_id = 1
+        self._unsaved_id = 0  # counts down: incidents the database refused get -1, -2, ...
         self.active_incidents: Dict[Tuple[str, str], int] = {}  # (category, reason) -> incident_id
         self.last_export_timestamp: Optional[datetime] = None
         self.last_export_minute_key: Optional[str] = None
@@ -809,15 +822,15 @@ class NetworkStabilityEngine:
         return sqlite3.connect(self._db_path)
 
     def _db_insert_incident(self, inc: 'Incident'):
-        """INSERT a newly created incident into the database."""
+        """INSERT a new incident; the database gives it its number (``inc.id``)."""
         try:
             con = self._db_conn()
-            con.execute(
-                "INSERT INTO incidents (id, start_time, end_time, duration, severity, "
+            cur = con.execute(
+                "INSERT INTO incidents (start_time, end_time, duration, severity, "
                 "category, start_status, end_status, cause, details, cause_timeline) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
-                    inc.id, inc.start_time, inc.end_time, inc.duration,
+                    inc.start_time, inc.end_time, inc.duration,
                     inc.severity, inc.category, inc.start_status, inc.end_status,
                     inc.cause,
                     json.dumps(inc.details, ensure_ascii=False),
@@ -826,11 +839,18 @@ class NetworkStabilityEngine:
             )
             con.commit()
             con.close()
-        except (sqlite3.Error, OSError):
-            pass
+            inc.id = cur.lastrowid
+        except (sqlite3.Error, OSError) as exc:
+            log.error("incident from %s not saved: %s", inc.start_time, exc)
+            if inc.id >= 0:
+                self._unsaved_id -= 1
+                inc.id = self._unsaved_id
 
     def _db_update_incident(self, inc: 'Incident'):
         """UPDATE an existing incident (severity escalation or closure)."""
+        if inc.id < 0:
+            self._db_insert_incident(inc)  # the first try failed
+            return
         try:
             con = self._db_conn()
             con.execute(
@@ -845,8 +865,8 @@ class NetworkStabilityEngine:
             )
             con.commit()
             con.close()
-        except (sqlite3.Error, OSError):
-            pass
+        except (sqlite3.Error, OSError) as exc:
+            log.error("incident %d not updated: %s", inc.id, exc)
 
     def _db_load_incidents(self, limit: int = 500,
                            severity_filter: str = "ALL",
@@ -878,6 +898,19 @@ class NetworkStabilityEngine:
     def add_sample(self, s: Sample):
         # BoundedDeque enforces maxlen=3000 automatically.
         self.samples.append(s)
+
+    def start_baseline(self, gateway: str, dns_servers: List[str], local_ip: str) -> None:
+        """Use the saved "known good" router and DNS, or save today's the first time.
+
+        Saving anew on every start would hide a change made while the app was
+        closed. "Set Baseline" in the settings accepts a wanted change.
+        """
+        if self.baseline_gateway or self.baseline_dns:
+            if self.intelligence:
+                self.intelligence.update_baseline(
+                    self.baseline_gateway, self.baseline_dns, local_ip)
+        elif gateway or dns_servers:
+            self.set_baseline(gateway, dns_servers, local_ip)
 
     def set_baseline(self, gateway: str, dns_servers: List[str], local_ip: str = ""):
         self.baseline_gateway = gateway
@@ -1118,7 +1151,7 @@ class NetworkStabilityEngine:
             # Create new incident if this (category, reason) combination doesn't exist
             if key not in self.active_incidents:
                 inc = Incident(
-                    id=self._next_incident_id,
+                    id=0,
                     start_time=now_ts(),
                     end_time="",
                     duration="",
@@ -1139,10 +1172,9 @@ class NetworkStabilityEngine:
                         "reason": reason
                     }]
                 )
-                self.active_incidents[key] = inc.id
-                self._next_incident_id += 1
-                self.incidents.append(inc)
                 self._db_insert_incident(inc)
+                self.active_incidents[key] = inc.id
+                self.incidents.append(inc)
             else:
                 # Update existing incident with same category/reason
                 incident_id = self.active_incidents[key]
@@ -1164,6 +1196,7 @@ class NetworkStabilityEngine:
                                 "reason": reason
                             })
                     self._db_update_incident(inc)
+                    self.active_incidents[key] = inc.id
 
         # End incidents on recovery to OK - close ALL active incidents
         if status == "OK":
@@ -1544,9 +1577,7 @@ class App(AppBase):
             if not var.get().strip():  # keep anything typed in the meantime
                 var.set(value)
 
-        # Set initial baseline if we have network info
-        if gw or dns:
-            self.engine.set_baseline(gw, dns, ip)
+        self.engine.start_baseline(gw, dns, ip)
 
         # Log startup event
         self.engine.log_event(
@@ -2572,8 +2603,8 @@ class App(AppBase):
             report = {
                 "generated_at": now_ts(),
                 "settings": {
-                    "interval_ms": int(self.interval_ms.get()),
-                    "ping_timeout_ms": int(self.ping_timeout_ms.get()),
+                    "interval_ms": read_int(self.interval_ms, 3000),
+                    "ping_timeout_ms": read_int(self.ping_timeout_ms, 1500),
                     "target1": self.target1.get().strip(),
                     "target2": self.target2.get().strip(),
                     "dns_domain": self.dns_domain.get().strip(),
@@ -2622,7 +2653,7 @@ class App(AppBase):
             "target1": self.target1.get().strip() or "8.8.8.8",
             "target2": self.target2.get().strip() or "1.1.1.1",
             "dns_domain": self.dns_domain.get().strip() or "google.com",
-            "ping_timeout_ms": int(self.ping_timeout_ms.get()),
+            "ping_timeout_ms": read_int(self.ping_timeout_ms, 1500),
         }
 
         # A check can take longer than the timer (during an outage), so never
@@ -2632,12 +2663,12 @@ class App(AppBase):
             self.work_q.put_nowait(("sample", sample_params))
 
         # Sync latency thresholds to engine
-        self.engine.thresh_elevated = self.thresh_elevated.get()
-        self.engine.thresh_high = self.thresh_high.get()
+        self.engine.thresh_elevated = read_int(self.thresh_elevated, 200)
+        self.engine.thresh_high = read_int(self.thresh_high, 400)
 
         # Sync export hour/minute to engine and check for auto export
-        self.engine.export_hour = self.auto_export_hour.get()
-        self.engine.export_minute = self.auto_export_minute.get()
+        self.engine.export_hour = read_int(self.auto_export_hour, 23)
+        self.engine.export_minute = read_int(self.auto_export_minute, 30)
         self.engine.auto_export_check(self.auto_export_enabled, self.auto_export_hour, self.export_folder)
 
         # Reduce refresh frequency to improve performance
@@ -2651,14 +2682,16 @@ class App(AppBase):
             self.refresh_diagnostics()
 
         # Dynamic interval: faster polling during active incidents
-        base_ms = int(self.interval_ms.get())
+        base_ms = read_int(self.interval_ms, 3000)
         status = self.engine.last_status
-        has_active = bool(self.engine.active_incidents)
+        # A copy: the worker adds and removes incidents while this runs.
+        active = [self.engine._find_incident(iid)
+                  for iid in list(self.engine.active_incidents.values())]
+        has_active = bool(active)
 
-        if status == "DOWN" or (has_active and any(
-                self.engine._sev_rank(self.engine._find_incident(iid).severity) >= 3
-                for iid in self.engine.active_incidents.values()
-                if self.engine._find_incident(iid))):
+        if status == "DOWN" or any(
+                inc is not None and self.engine._sev_rank(inc.severity) >= 3
+                for inc in active):
             # Critical/DOWN: poll every 1.5s for precise timing
             interval = max(1500, base_ms // 3)
         elif status == "DEGRADED" or has_active:
