@@ -48,6 +48,8 @@ TOOL_DESCRIPTION = "Transparent overlay blocks keyboard input - stops kids from 
 #  Config / crash-flag / panic-unlock helpers
 # ─────────────────────────────────────────────
 
+_U_KEY_SCAN_CODE = 22  # the physical U key, the same on every layout
+
 DEFAULT_CONFIG = {
     "esc_unlock": False,
     "panic_corner": "top-left",   # one of: top-left, top-right, bottom-left, bottom-right
@@ -925,7 +927,7 @@ class ScreenLockApp:
                 return
 
             # Unlock combos — silent, no popup
-            if "ctrl" in _pressed and "alt" in _pressed and name == "u":
+            if _is_unlock_combo(_pressed, name, event.scan_code):
                 _schedule_unlock(app)
                 return
             if esc_enabled and name == "esc":
@@ -1051,6 +1053,16 @@ class ScreenLockApp:
         # Clear the flag on graceful shutdown so we don't false-positive the
         # next launch into the crash-recovery prompt.
         clear_lock_flag()
+
+
+def _is_unlock_combo(pressed: set[str], name: str, scan_code: int) -> bool:
+    """Tell whether Ctrl+Alt+U is down, whatever the keyboard layout.
+
+    Under a Greek layout the U key is called "θ", so its place on the
+    keyboard counts too.
+    """
+    return "ctrl" in pressed and "alt" in pressed and (
+        name == "u" or scan_code == _U_KEY_SCAN_CODE)
 
 
 def _schedule_unlock(app: ScreenLockApp):
