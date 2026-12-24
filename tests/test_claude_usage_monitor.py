@@ -1,12 +1,14 @@
 """Tests for pure helper functions in claude_usage_monitor."""
 from pathlib import Path
 import sys
+import threading
 
 # Make 'tools' importable when running pytest from project root
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from tools.claude_usage_monitor import (  # noqa: E402
+import tools.archived.claude_usage_monitor as cum  # noqa: E402
+from tools.archived.claude_usage_monitor import (  # noqa: E402
     _is_cold_turn,
     _cache_efficiency,
     _cache_trend,
@@ -16,24 +18,38 @@ from tools.claude_usage_monitor import (  # noqa: E402
 
 
 # ---------- _is_cold_turn ----------
+# Signature is (cache_read, cache_write). A turn is cold when it REBUILDS more
+# context than it reuses. Keying on input_tokens (the old rule) never fired,
+# because Claude Code bills rebuilt context as cache_creation and leaves
+# input_tokens in single digits on a warm session.
 
-def test_is_cold_turn_true_when_mostly_fresh_input():
-    # 5000 input, 1000 cache_read -> ratio = 1000 / 6000 = 0.167 < 0.5, and input >= 2000
-    assert _is_cold_turn(5000, 1000) is True
+def test_is_cold_turn_true_when_rebuilding_more_than_reusing():
+    # 1000 cache_read, 20000 cache_write -> rebuilding, and above the 2000 floor
+    assert _is_cold_turn(1000, 20000) is True
 
 
-def test_is_cold_turn_false_when_cache_dominates():
-    # 3000 input, 20000 cache_read -> ratio = 20000 / 23000 = 0.87 >= 0.5
-    assert _is_cold_turn(3000, 20000) is False
+def test_is_cold_turn_false_when_cache_read_dominates():
+    # 20000 cache_read, 3000 cache_write -> reusing context, healthy
+    assert _is_cold_turn(20000, 3000) is False
 
 
 def test_is_cold_turn_false_for_tiny_turns_regardless_of_ratio():
-    # 500 input (below 2000 floor) -> always False
-    assert _is_cold_turn(500, 0) is False
+    # 1500 total (below 2000 floor) -> always False
+    assert _is_cold_turn(0, 1500) is False
 
 
 def test_is_cold_turn_false_when_both_zero():
     assert _is_cold_turn(0, 0) is False
+
+
+def test_is_cold_turn_ignores_tiny_input_tokens():
+    """Regression: the real shape of a broken warm session.
+
+    A turn that re-caches a 200k context reports input_tokens=8. The old rule
+    required input_tokens >= 2000 and so scored this as warm -- it fired on
+    1 of 426 local sessions.
+    """
+    assert _is_cold_turn(99_084, 1_772_580) is True
 
 
 # ---------- _cache_efficiency ----------
@@ -73,11 +89,12 @@ def test_cache_trend_near_zero_when_stable():
 # ---------- _cold_turn_count ----------
 
 def test_cold_turn_count_mixed():
+    # tuple layout: (ts, cost, input, output, cache_read, cache_write, model)
     turns = [
-        ("t", 0.0, 5000, 50, 500, 0, "m"),    # cold (big input, low cache)
-        ("t", 0.0, 3000, 50, 10000, 0, "m"),  # warm
-        ("t", 0.0, 500, 50, 0, 0, "m"),       # tiny - not cold
-        ("t", 0.0, 6000, 50, 100, 0, "m"),    # cold
+        ("t", 0.0, 8, 50, 500, 9000, "m"),      # cold (rebuild >> reuse)
+        ("t", 0.0, 8, 50, 10000, 3000, "m"),    # warm
+        ("t", 0.0, 8, 50, 200, 400, "m"),       # tiny - not cold
+        ("t", 0.0, 8, 50, 100, 60000, "m"),     # cold
     ]
     assert _cold_turn_count(turns) == 2
 
@@ -85,25 +102,25 @@ def test_cold_turn_count_mixed():
 # ---------- _cold_turns_cluster_end ----------
 
 def test_cold_turns_cluster_end_false_with_few_turns():
-    turns = [("t", 0.0, 5000, 50, 0, 0, "m")] * 3
+    turns = [("t", 0.0, 8, 50, 100, 9000, "m")] * 3
     assert _cold_turns_cluster_end(turns) is False
 
 
 def test_cold_turns_cluster_end_true_when_3_of_last_5_are_cold():
-    warm = ("t", 0.0, 2000, 50, 10000, 0, "m")
-    cold = ("t", 0.0, 5000, 50, 100, 0, "m")
+    warm = ("t", 0.0, 8, 50, 10000, 1000, "m")
+    cold = ("t", 0.0, 8, 50, 100, 9000, "m")
     turns = [warm, warm, warm, cold, cold, warm, cold]  # last 5: warm, cold, cold, warm, cold
     assert _cold_turns_cluster_end(turns) is True
 
 
 def test_cold_turns_cluster_end_false_when_only_2_of_last_5_are_cold():
-    warm = ("t", 0.0, 2000, 50, 10000, 0, "m")
-    cold = ("t", 0.0, 5000, 50, 100, 0, "m")
+    warm = ("t", 0.0, 8, 50, 10000, 1000, "m")
+    cold = ("t", 0.0, 8, 50, 100, 9000, "m")
     turns = [warm, warm, warm, warm, cold, warm, cold]  # last 5: warm, warm, cold, warm, cold
     assert _cold_turns_cluster_end(turns) is False
 
 
-from tools.claude_usage_monitor import (  # noqa: E402
+from tools.archived.claude_usage_monitor import (  # noqa: E402
     _estimate_tool_tokens,
     _estimate_tool_cost,
 )
@@ -133,7 +150,7 @@ def test_estimate_tool_cost_zero_tokens_zero_cost():
     assert _estimate_tool_cost(0, 0, pricing) == 0.0
 
 
-from tools.claude_usage_monitor import (  # noqa: E402
+from tools.archived.claude_usage_monitor import (  # noqa: E402
     _rotate_subscores,
     _rotate_pill_state,
     _rotate_explanation,
@@ -160,8 +177,8 @@ def test_rotate_subscores_none_below_5_turns():
 
 def test_rotate_pill_state_thresholds():
     assert _rotate_pill_state(0)[0] == "KEEP GOING"
-    assert _rotate_pill_state(29.9)[0] == "KEEP GOING"
-    assert _rotate_pill_state(30)[0] == "CONSIDER ROTATING"
+    assert _rotate_pill_state(34.9)[0] == "KEEP GOING"
+    assert _rotate_pill_state(35)[0] == "CONSIDER ROTATING"
     assert _rotate_pill_state(59.9)[0] == "CONSIDER ROTATING"
     assert _rotate_pill_state(60)[0] == "ROTATE NOW"
     assert _rotate_pill_state(100)[0] == "ROTATE NOW"
@@ -175,33 +192,135 @@ def test_rotate_total_is_zero_for_uniform_cheap_session():
     assert sub["total"] < 1.0
 
 
-def test_rotate_total_red_for_severe_signals():
-    # Small cold-start turns, bloated bloated late turns, degrading cache.
-    # Waste factor must be > 1, so early-turn token totals are smaller than late.
-    first5 = [_turn(cost=0.05, inp=1500, out=200, cr=800, cw=0)] * 5
-    last5 = [_turn(cost=0.80, inp=8000, out=500, cr=1500, cw=0)] * 5
-    session = _make_session(
-        first5 + last5,
-        assistant_turns=50,
-        cluster_end=True,
-        trend=-0.2,
-    )
-    sub = _rotate_subscores(session)
+def test_rotate_ignores_session_length():
+    """Long cache-healthy sessions are an accepted working mode (ADR 2026-07-03).
+
+    Same uniform healthy turns, 20x the turn count -> identical score.
+    """
+    short = _rotate_subscores(_make_session([_turn(0.05)] * 10, assistant_turns=10))
+    long_ = _rotate_subscores(_make_session([_turn(0.05)] * 10, assistant_turns=900))
+    assert short is not None and long_ is not None
+    assert short["total"] == long_["total"]
+    assert long_["total"] < 1.0
+
+
+def test_rotate_total_red_when_cache_is_being_rebuilt():
+    """The real rotate condition: context moving from cache_read to cache_write.
+
+    Warm turns reuse a 200k context; the late turns re-create it every turn, so
+    the same context bills at 1.25x instead of 0.1x.
+    """
+    warm = [_turn(cost=0.03, inp=8, out=400, cr=200_000, cw=2_000)] * 8
+    broken = [_turn(cost=0.55, inp=8, out=400, cr=10_000, cw=200_000)] * 5
+    sub = _rotate_subscores(_make_session(warm + broken, assistant_turns=50))
     assert sub is not None
-    # savings ~94, waste ~75, trend 40, turns 50, cluster 100
-    # -> 0.50*94 + 0.20*75 + 0.15*40 + 0.10*50 + 0.05*100 ~= 78
-    assert sub["total"] >= 60   # red territory
+    assert sub["raw"]["rebuild"] > 80        # cost is nearly all cache creation
+    assert sub["raw"]["cold_cluster"] == 100  # 3+ of last 5 rebuild-dominant
+    assert sub["total"] >= 60                 # red territory
+
+
+def test_rotate_stays_quiet_on_a_long_warm_session_that_merely_grew():
+    """The clauditor false-rotation case: context grew 10x, all of it cache reads.
+
+    Naive token counting calls this ~10x wasteful. Priced, it is healthy: the
+    grown context bills at 0.1x, so cost per turn barely moves.
+    """
+    early = [_turn(cost=0.028, inp=8, out=400, cr=20_000, cw=1_500)] * 5
+    late = [_turn(cost=0.034, inp=8, out=400, cr=200_000, cw=1_500)] * 8
+    sub = _rotate_subscores(_make_session(early + late, assistant_turns=190))
+    assert sub is not None
+    assert sub["raw"]["rebuild"] == 0
+    assert sub["raw"]["cold_cluster"] == 0
+    assert sub["total"] < 35   # below the amber band
 
 
 def test_rotate_explanation_picks_dominant_factor():
-    first5 = [_turn(cost=0.05)] * 5
-    last5 = [_turn(cost=0.50)] * 5
-    session = _make_session(first5 + last5, assistant_turns=20, trend=0.0)
-    sub = _rotate_subscores(session)
+    warm = [_turn(cost=0.03, inp=8, out=400, cr=200_000, cw=2_000)] * 8
+    broken = [_turn(cost=0.55, inp=8, out=400, cr=10_000, cw=200_000)] * 5
+    sub = _rotate_subscores(_make_session(warm + broken, assistant_turns=50))
     assert sub is not None
     text = _rotate_explanation(sub)
-    # Savings should dominate (huge cost delta, nothing else triggered)
-    assert "projected fresh" in text
+    assert "rebuilding cache" in text or "median turn" in text
+
+
+def test_rotate_explanation_is_reassuring_when_nothing_fires():
+    sub = _rotate_subscores(_make_session([_turn(0.05)] * 10, assistant_turns=10))
+    assert sub is not None
+    assert "healthy" in _rotate_explanation(sub)
+
+
+def test_rotate_calibration_bands():
+    """Guards the weight/threshold set calibrated on 426 local sessions.
+
+    Those constants were picked together: with these weights the amber band at
+    35 puts 13.8% of sessions in an alert state (7.3% amber, 6.6% red). Changing
+    a weight without re-running the calibration silently moves the alert rate,
+    so this test fails loudly rather than letting the drift through.
+    """
+    import tools.archived.claude_usage_monitor as cum
+
+    weights = (cum._ROTATE_W_SAVINGS, cum._ROTATE_W_REBUILD,
+               cum._ROTATE_W_CACHE_TREND, cum._ROTATE_W_COLD_CLUSTER)
+    assert abs(sum(weights) - 1.0) < 1e-9, "rotate weights must sum to 1.0"
+    assert not hasattr(cum, "_ROTATE_W_TURN_COUNT"), (
+        "session length was retired as a rotate input by ADR 2026-07-03"
+    )
+    assert 0 < cum._ROTATE_AMBER < cum._ROTATE_RED <= 100
+    assert cum._ROTATE_AMBER == 35 and cum._ROTATE_RED == 60
+    assert cum._REBUILD_FLOOR < cum._REBUILD_CEIL
+    assert cum._TREND_DROP_FLOOR < cum._TREND_DROP_CEIL
+
+
+def test_rotate_status_card_empty_when_nothing_live():
+    from tools.archived.claude_usage_monitor import _rotate_status_card
+
+    assert _rotate_status_card([])["text"] == "—"
+    # sessions too short to score also yield no verdict
+    short = _make_session([_turn(0.05)] * 3, assistant_turns=3)
+    assert _rotate_status_card([short])["text"] == "—"
+
+
+def test_rotate_status_card_reports_worst_session():
+    from tools.archived.claude_usage_monitor import _rotate_status_card
+
+    healthy = _make_session([_turn(0.05)] * 10, assistant_turns=10)
+    warm = [_turn(cost=0.03, inp=8, out=400, cr=200_000, cw=2_000)] * 8
+    broken_turns = [_turn(cost=0.55, inp=8, out=400, cr=10_000, cw=200_000)] * 5
+    broken = _make_session(warm + broken_turns, assistant_turns=50)
+
+    assert _rotate_status_card([healthy])["text"] == "KEEP GOING"
+    # the worst session decides, not the average or the first
+    assert _rotate_status_card([healthy, broken])["text"] == "ROTATE NOW"
+    assert _rotate_status_card([broken, healthy])["text"] == "ROTATE NOW"
+
+
+def test_rotate_status_card_counts_multiple_flagged():
+    from tools.archived.claude_usage_monitor import _rotate_status_card
+
+    warm = [_turn(cost=0.03, inp=8, out=400, cr=200_000, cw=2_000)] * 8
+    bad = [_turn(cost=0.55, inp=8, out=400, cr=10_000, cw=200_000)] * 5
+    broken = _make_session(warm + bad, assistant_turns=50)
+    healthy = _make_session([_turn(0.05)] * 10, assistant_turns=10)
+
+    # one flagged -> no count suffix; two -> suffix
+    assert _rotate_status_card([broken, healthy])["text"] == "ROTATE NOW"
+    assert _rotate_status_card([broken, broken])["text"] == "ROTATE NOW (2)"
+
+
+def test_waste_factor_is_priced_not_token_counted():
+    """Regression for the clauditor bug (discovery 2026-08-02).
+
+    A turn reading 231k cached tokens against 2 fresh input tokens is cheap.
+    Summing token classes at face value called it ~10x wasteful; pricing it
+    shows the session costing slightly LESS per turn than at its start.
+    """
+    from tools.archived.claude_usage_monitor import _waste_factor
+
+    early = [_turn(cost=0.040, inp=2, out=900, cr=25_000, cw=1_000)] * 5
+    late = [_turn(cost=0.032, inp=2, out=300, cr=231_455, cw=1_000)] * 5
+    wf = _waste_factor(early + late)
+    assert wf is not None
+    assert wf < 1.0, "cache-warm session must not read as wasteful"
 
 
 # =============================================================================
@@ -210,7 +329,7 @@ def test_rotate_explanation_picks_dominant_factor():
 
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
-from tools.claude_usage_monitor import (  # noqa: E402
+from tools.archived.claude_usage_monitor import (  # noqa: E402
     _parse_timestamp,
     _get_pricing,
     LOCAL_TZ,
@@ -305,7 +424,7 @@ class TestMonthsSpanned:
         """Return a minimal object whose _sessions attr lets _months_spanned run."""
         import types
         # Patch just the method onto a plain object — no GUI needed.
-        from tools.claude_usage_monitor import ClaudeUsageMonitor
+        from tools.archived.claude_usage_monitor import ClaudeUsageMonitor
         obj = object.__new__(ClaudeUsageMonitor)
         obj._sessions = sessions
         return obj
@@ -382,7 +501,7 @@ class TestGetPricing:
 # T1 — mtime-cache for JSONL parsing
 # =============================================================================
 
-from tools.claude_usage_monitor import (  # noqa: E402
+from tools.archived.claude_usage_monitor import (  # noqa: E402
     _parse_session_file_cached,
     _SESSION_CACHE,
 )
@@ -443,7 +562,7 @@ class TestSessionMtimeCache:
 # T4 — time-window filter bucketing
 # =============================================================================
 
-from tools.claude_usage_monitor import ClaudeUsageMonitor  # noqa: E402
+from tools.archived.claude_usage_monitor import ClaudeUsageMonitor  # noqa: E402
 
 
 class TestWindowFilter:
@@ -499,7 +618,7 @@ class TestWindowFilter:
 # T10 — notification dedup state
 # =============================================================================
 
-from tools.claude_usage_monitor import (  # noqa: E402
+from tools.archived.claude_usage_monitor import (  # noqa: E402
     _rotate_level,
     _should_notify,
     _record_notified,
@@ -510,10 +629,10 @@ from tools.claude_usage_monitor import (  # noqa: E402
 class TestRotateLevel:
     def test_below_amber_is_none(self):
         assert _rotate_level(0) == "none"
-        assert _rotate_level(29.9) == "none"
+        assert _rotate_level(34.9) == "none"
 
     def test_amber_threshold(self):
-        assert _rotate_level(30) == "amber"
+        assert _rotate_level(35) == "amber"
         assert _rotate_level(59.9) == "amber"
 
     def test_red_threshold(self):
@@ -571,7 +690,7 @@ class TestRecordNotified:
 # Cost composition + turn stats (Session Detail)
 # =============================================================================
 
-from tools.claude_usage_monitor import (  # noqa: E402
+from tools.archived.claude_usage_monitor import (  # noqa: E402
     _cost_composition,
     _turn_cost_stats,
 )
@@ -656,3 +775,72 @@ class TestEvictInactiveNotifs:
         returned = _evict_inactive_notifs(state, set())
         assert returned is state
         assert state == {}
+
+
+class TestBgLoadWindowClosedMidLoad:
+    """Closing the window while _bg_load is in flight must not throw.
+
+    The loader thread ends with a hand-off back to the Tk main loop. If the
+    user closes the window during the initial load or a Refresh Now, that
+    hand-off used to raise RuntimeError("main thread is not in main loop")
+    from tkinter._register and print a traceback from the worker thread.
+
+    _bg_load is called as an unbound function with a stub 'self', so these
+    tests need no Tk root and no event loop.
+    """
+
+    class _DeadWindow:
+        """Window already destroyed: .after() raises like a dead main loop."""
+
+        def after(self, delay_ms, callback):
+            raise RuntimeError("main thread is not in main loop")
+
+    class _LiveWindow:
+        def __init__(self):
+            self.scheduled = []
+
+        def after(self, delay_ms, callback):
+            self.scheduled.append((delay_ms, callback))
+            return "after#1"
+
+    def _stub_sessions(self, monkeypatch, sessions):
+        monkeypatch.setattr(cum, "load_all_sessions", lambda: sessions)
+
+    def test_destroyed_window_does_not_raise(self, monkeypatch):
+        self._stub_sessions(monkeypatch, [{"session_id": "s1"}])
+        # Must return normally rather than propagate RuntimeError.
+        cum.ClaudeUsageMonitor._bg_load(self._DeadWindow())
+
+    def test_destroyed_window_does_not_raise_from_worker_thread(self, monkeypatch):
+        """The real shape: the throw happens on the loader thread."""
+        self._stub_sessions(monkeypatch, [{"session_id": "s1"}])
+        errors: list = []
+
+        def worker():
+            try:
+                cum.ClaudeUsageMonitor._bg_load(self._DeadWindow())
+            except BaseException as exc:  # noqa: BLE001 - test asserts nothing escapes
+                errors.append(exc)
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        t.join(timeout=5)
+        assert not t.is_alive(), "_bg_load hung"
+        assert not errors, f"_bg_load raised on the worker thread: {errors}"
+
+    def test_live_window_still_gets_the_handoff(self, monkeypatch):
+        """The guard must not silently drop the normal path."""
+        sessions = [{"session_id": "s1"}]
+        self._stub_sessions(monkeypatch, sessions)
+        win = self._LiveWindow()
+        cum.ClaudeUsageMonitor._bg_load(win)
+
+        assert len(win.scheduled) == 1
+        delay_ms, callback = win.scheduled[0]
+        assert delay_ms == 0
+
+        # The queued callback carries the loaded sessions through to _on_loaded.
+        seen = []
+        win._on_loaded = seen.append
+        callback()
+        assert seen == [sessions]

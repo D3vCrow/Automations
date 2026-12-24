@@ -332,3 +332,47 @@ def test_runner_refuses_symlink_escape_from_tools(tmp_path):
             link.unlink()
         except FileNotFoundError:
             pass
+
+
+def test_discover_tools_cache_skips_unchanged_files(tmp_path, monkeypatch):
+    """A second look parses only the tool file that changed."""
+    import Main
+
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir()
+    cache = tmp_path / "tool_cache.json"
+    for name in ("alpha", "beta"):
+        (tools_dir / f"{name}.py").write_text(
+            f'TOOL_NAME = "{name}"\nTOOL_DESCRIPTION = "d"\n\ndef run_tool():\n    pass\n',
+            encoding="utf-8",
+        )
+    (tools_dir / "helper.py").write_text("X = 1\n", encoding="utf-8")
+    first, _ = Main.discover_tools(tools_dir, cache)
+
+    parsed: list[str] = []
+    real = Main._parse_tool_metadata
+    monkeypatch.setattr(
+        Main, "_parse_tool_metadata", lambda p: parsed.append(p.name) or real(p)
+    )
+    assert Main.discover_tools(tools_dir, cache) == (first, [])
+    assert parsed == []
+
+    (tools_dir / "beta.py").write_text(
+        'TOOL_NAME = "beta renamed"\n\ndef run_tool():\n    pass\n', encoding="utf-8"
+    )
+    tools, _ = Main.discover_tools(tools_dir, cache)
+    assert parsed == ["beta.py"]
+    assert [t["name"] for t in tools] == ["alpha", "beta renamed"]
+
+
+def test_discover_tools_cache_still_reports_broken_files(tmp_path):
+    """A file with a syntax error is reported on every look, not only the first."""
+    import Main
+
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir()
+    (tools_dir / "broken.py").write_text("def run_tool(:\n", encoding="utf-8")
+    cache = tmp_path / "tool_cache.json"
+    for _ in range(2):
+        _tools, failures = Main.discover_tools(tools_dir, cache)
+        assert [f["filename"] for f in failures] == ["broken.py"]

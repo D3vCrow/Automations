@@ -2,175 +2,300 @@
 network_pattern_analyzer.py
 
 NETWORK PATTERN ANALYZER
-- Load export files from Network Stability Monitor
-- Analyze patterns in network incidents
-- Detect time correlations and frequency patterns
-- Generate analysis reports
+- Reads the daily export files of the Network Stability Monitor
+- Shows at which hours incidents start, which kinds there are and how long they last
+- Shows which kind of incident often follows another one
+- Saves the analysis as JSON
 
 Dependencies:
   pip install customtkinter
 """
 
-import os
-import json
-import glob
+import statistics
+import threading
+from collections import Counter, defaultdict
 from datetime import datetime
-from typing import Dict, List, Any, Tuple
-from collections import defaultdict, Counter
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
-import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
 import customtkinter as ctk
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
 
+from tools._common import ui_theme as theme
+from tools._common.atomic_io import atomic_write_json, read_json
+from tools._common.config import get_config
 from tools._common.exceptions import narrow_excepts
 from tools._common.logging import get_logger
+from tools._common.nsm_history import load_exports
+from tools._common.threadsafe import safe_after
 
 TOOL_NAME = "Network Pattern Analyzer"
+TOOL_DESCRIPTION = "Finds patterns in the Stability Monitor's daily exports."
 log = get_logger(__name__)
 
+MONITOR_STATE = Path(__file__).resolve().parent / "net_stability_state.json"
+
+# What the monitor's category names mean.
+KIND_NAMES = {
+    "DEGRADED": "Slow or losing data",
+    "GATEWAY": "Router not answering",
+    "DNS": "Address lookup failing",
+    "ISP": "Internet provider down",
+    "LINK": "This PC not connected",
+    "SECURITY": "Security warning",
+}
+
+
+def kind_name(category: str) -> str:
+    """Return a category in plain words, or as it is when it is not known."""
+    return KIND_NAMES.get(category, category.capitalize())
+
+
+def format_length(seconds: Optional[float]) -> str:
+    """Return a duration such as ``45 s``, ``12 min`` or ``3.2 h``."""
+    if seconds is None:
+        return "-"
+    if seconds < 60:
+        return f"{seconds:.0f} s"
+    if seconds < 3600:
+        return f"{seconds / 60:.0f} min"
+    return f"{seconds / 3600:.1f} h"
+
+
+def export_folder() -> Path:
+    """Return the folder the Stability Monitor writes its exports to."""
+    state = read_json(str(MONITOR_STATE), default=None)
+    settings = state.get("settings") if isinstance(state, dict) else None
+    chosen = settings.get("export_folder") if isinstance(settings, dict) else None
+    return Path(chosen or get_config("AUTOMATIONS_NSM_EXPORT_DIR", default="exports"))
+
+
 class NetworkPatternAnalyzer:
-    def __init__(self):
-        self.root = tk.Tk()
-        self.root.title("Network Pattern Analyzer")
-        self.root.geometry("1000x700")
-        
-        self.export_data: List[Dict] = []
+    """The window: headline numbers, a chart per hour and two tables."""
+
+    def __init__(self, root: Any):
+        self.root = root
+        root.title("Network Pattern Analyzer")
+        root.geometry("1040x760")
+        root.minsize(820, 600)
+
         self.analysis_results: Dict[str, Any] = {}
-        
+        self.files_read = 0
+        self._hours: List[int] = []
+        self._hover: Optional[int] = None
+
         self._build_ui()
-        
-    def _build_ui(self):
-        """Build the user interface"""
-        # Main container
-        main_frame = ctk.CTkFrame(self.root)
-        main_frame.pack(fill="both", expand=True, padx=20, pady=20)
-        
-        # Title
-        ctk.CTkLabel(main_frame, text="🔍 Network Pattern Analyzer", 
-                     font=ctk.CTkFont(size=20, weight="bold")).pack(pady=20)
-        
-        # Control panel
-        control_frame = ctk.CTkFrame(main_frame)
-        control_frame.pack(fill="x", pady=10)
-        
-        # Buttons
-        button_frame = ctk.CTkFrame(control_frame)
-        button_frame.pack(pady=10)
-        
-        ctk.CTkButton(button_frame, text="📁 Load Exports", 
-                     command=self.load_exports, width=150, height=40).pack(side="left", padx=10)
-        ctk.CTkButton(button_frame, text="🔬 Analyze", 
-                     command=self.analyze_patterns, width=150, height=40).pack(side="left", padx=10)
-        ctk.CTkButton(button_frame, text="💾 Export Analysis", 
-                     command=self.export_analysis, width=150, height=40).pack(side="left", padx=10)
-        
-        # Status label
-        self.status_label = ctk.CTkLabel(control_frame, text="Ready to load export files...", 
-                                        font=ctk.CTkFont(size=12))
-        self.status_label.pack(pady=5)
-        
-        # Results panel
-        results_frame = ctk.CTkFrame(main_frame)
-        results_frame.pack(fill="both", expand=True, pady=10)
-        
-        ctk.CTkLabel(results_frame, text="Analysis Results", 
-                     font=ctk.CTkFont(size=16, weight="bold")).pack(pady=10)
-        
-        # Results text area
-        self.results_text = ctk.CTkTextbox(results_frame, wrap="word")
-        self.results_text.pack(fill="both", expand=True, padx=10, pady=10)
-        self.results_text.insert("1.0", "Load export files and click 'Analyze' to see patterns...")
-        self.results_text.configure(state="disabled")
-        
-    def load_exports(self):
-        """Load all export files from the exports folder"""
-        try:
-            # Look for export files
-            export_pattern = os.path.join("exports", "network_export_*.json")
-            export_files = glob.glob(export_pattern)
-            
-            if not export_files:
-                messagebox.showwarning("No Files", "No export files found in 'exports' folder.")
-                self.status_label.configure(text="No export files found")
-                return
-                
-            self.export_data.clear()
-            incidents_count = 0
-            events_count = 0
-            
-            # Load each export file
-            for file_path in sorted(export_files):
-                try:
-                    with open(file_path, 'r', encoding='utf-8') as f:
-                        data = json.load(f)
-                        self.export_data.append(data)
-                        incidents_count += len(data.get('incidents', []))
-                        events_count += len(data.get('events', []))
-                except (OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
-                    print(f"Error loading {file_path}: {e}")
-                    
+        self.load(export_folder())
+
+    # ---------- Window ----------
+
+    def _build_ui(self) -> None:
+        theme.apply_dark_treeview_style(self.root)
+        page = ctk.CTkFrame(self.root, fg_color="transparent")
+        page.pack(fill="both", expand=True, padx=16, pady=14)
+
+        top = ctk.CTkFrame(page, fg_color="transparent")
+        top.pack(fill="x")
+        self.save_button = ctk.CTkButton(top, text="Save analysis", width=110,
+                                         command=self.export_analysis, state="disabled")
+        self.save_button.pack(side="right")
+        self.folder_button = ctk.CTkButton(top, text="Other folder", width=110,
+                                           command=self._choose_folder)
+        self.folder_button.pack(side="right", padx=8)
+        ctk.CTkLabel(top, text="Network Pattern Analyzer",
+                     font=(theme.FONT_FAMILY, 20, "bold")).pack(side="left")
+        self.status_label = ctk.CTkLabel(page, text="", text_color=theme.TEXT_MUTED,
+                                         anchor="w", justify="left", wraplength=960)
+        self.status_label.pack(fill="x", pady=(2, 10))
+
+        tiles = ctk.CTkFrame(page, fg_color="transparent")
+        tiles.pack(fill="x")
+        self._tiles: Dict[str, Any] = {}
+        for column, (name, title) in enumerate((("count", "Incidents"), ("days", "Days with incidents"),
+                                                ("hour", "Busiest hour"), ("length", "Typical length"))):
+            tiles.columnconfigure(column, weight=1, uniform="tile")
+            card = ctk.CTkFrame(tiles, fg_color=theme.SURFACE)
+            card.grid(row=0, column=column, sticky="ew", padx=(0 if column == 0 else 8, 0))
+            ctk.CTkLabel(card, text=title, text_color=theme.TEXT_MUTED).pack(anchor="w", padx=14, pady=(8, 0))
+            value = ctk.CTkLabel(card, text="-", font=(theme.FONT_FAMILY, 24, "bold"))
+            value.pack(anchor="w", padx=14)
+            note = ctk.CTkLabel(card, text="", text_color=theme.TEXT_FAINT, font=(theme.FONT_FAMILY, 11))
+            note.pack(anchor="w", padx=14, pady=(0, 8))
+            self._tiles[name] = (value, note)
+
+        ctk.CTkLabel(page, text="Incidents by hour of the day",
+                     font=(theme.FONT_FAMILY, 14, "bold")).pack(anchor="w", pady=(14, 0))
+        ctk.CTkLabel(page, text="Hours when the monitor was not running count as zero.",
+                     text_color=theme.TEXT_FAINT, font=(theme.FONT_FAMILY, 11)).pack(anchor="w")
+        self.chart = tk.Canvas(page, height=210, bg=theme.INSET, highlightthickness=0)
+        self.chart.pack(fill="x", pady=(4, 0))
+        self.chart.bind("<Configure>", lambda _e: self._draw_hours())
+        self.chart.bind("<Motion>", self._point_at)
+        self.chart.bind("<Leave>", self._point_at)
+
+        tables = ctk.CTkFrame(page, fg_color="transparent")
+        tables.pack(fill="both", expand=True, pady=(14, 0))
+        tables.rowconfigure(1, weight=1)
+        tables.columnconfigure((0, 1), weight=1, uniform="table")
+        self.kinds = self._table(tables, 0, "What goes wrong", (
+            ("kind", "KIND", 170), ("count", "COUNT", 70), ("share", "SHARE", 60),
+            ("typical", "TYPICAL", 70), ("longest", "LONGEST", 70)))
+        self.follows = self._table(tables, 1, "What follows within 10 minutes", (
+            ("first", "FIRST", 160), ("then", "THEN", 160),
+            ("count", "COUNT", 60), ("share", "SHARE", 60)))
+
+    def _table(self, parent: Any, column: int, title: str, columns: tuple) -> ttk.Treeview:
+        """Build one titled table; text columns left, numbers right."""
+        pad = (0, 8) if column == 0 else (8, 0)
+        ctk.CTkLabel(parent, text=title, font=(theme.FONT_FAMILY, 14, "bold")).grid(
+            row=0, column=column, sticky="w", padx=pad, pady=(0, 4))
+        table = ttk.Treeview(parent, columns=[c[0] for c in columns], show="headings", height=5)
+        for name, heading, width in columns:
+            side = "w" if name in ("kind", "first", "then") else "e"
+            table.heading(name, text=heading, anchor=side)
+            table.column(name, width=width, anchor=side, stretch=side == "w")
+        table.grid(row=1, column=column, sticky="nsew", padx=pad)
+        return table
+
+    # ---------- Loading ----------
+
+    def _choose_folder(self) -> None:
+        folder = filedialog.askdirectory(title="Folder with export files", parent=self.root)
+        if folder:
+            self.load(Path(folder))
+
+    def load(self, folder: Path) -> None:
+        """Read and analyze the exports in *folder* without stopping the window."""
+        self.folder_button.configure(state="disabled")
+        self.status_label.configure(text=f"Reading the exports in {folder} ...")
+
+        def work() -> None:
+            unreadable: List[str] = []
+            results: Dict[str, Any] = {}
+            files = len(list(folder.glob("*.json")))
+            try:
+                incidents = load_exports(folder, unreadable)
+                if incidents:
+                    results = self.analyze(incidents)
+            except Exception:  # noqa: BLE001 - a thread's error must reach the window
+                log.exception("analysis of %s failed", folder)
+                files = -1
+            safe_after(self.root, 0, lambda: self._show(folder, files, unreadable, results))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def analyze(self, incidents: List[Dict]) -> Dict[str, Any]:
+        """Run every analysis on *incidents*."""
+        return {
+            'summary': self._analyze_summary(incidents),
+            'time_distribution': self._analyze_time_distribution(incidents),
+            'category_frequency': self._analyze_category_frequency(incidents),
+            'average_duration': self._analyze_average_duration(incidents),
+            'length': self._analyze_length(incidents),
+            'repeating_time_windows': self._analyze_repeating_time_windows(incidents),
+            'sequential_correlations': self._analyze_sequential_correlations(incidents)
+        }
+
+    def _show(self, folder: Path, files: int, unreadable: List[str], results: Dict[str, Any]) -> None:
+        """Put the results in the window (runs on the window's own thread)."""
+        self.folder_button.configure(state="normal")
+        if not results:
+            why = ("could not be analyzed; the log file has the details" if files < 0
+                   else "has no incidents" if files else "has no export files")
             self.status_label.configure(
-                text=f"Loaded {len(export_files)} export files: {incidents_count} incidents, {events_count} events"
-            )
-            self.results_text.configure(state="normal")
-            self.results_text.delete("1.0", tk.END)
-            self.results_text.insert("1.0", f"✅ Successfully loaded {len(export_files)} export files:\n\n")
-            self.results_text.insert(tk.END, f"📊 Total incidents: {incidents_count}\n")
-            self.results_text.insert(tk.END, f"📋 Total events: {events_count}\n\n")
-            
-            for file_path in sorted(export_files):
-                filename = os.path.basename(file_path)
-                self.results_text.insert(tk.END, f"📄 {filename}\n")
-                
-            self.results_text.insert(tk.END, f"\nClick 'Analyze' to detect patterns...")
-            self.results_text.configure(state="disabled")
-
-        except (OSError, tk.TclError) as e:
-            messagebox.showerror("Load Error", f"Error loading export files:\n{e}")
-            self.status_label.configure(text="Error loading files")
-            
-    def analyze_patterns(self):
-        """Analyze patterns in the loaded export data"""
-        if not self.export_data:
-            messagebox.showwarning("No Data", "Please load export files first.")
+                text=f"{folder} {why}. The Stability Monitor saves an export there every day.")
             return
-            
-        try:
-            # Merge all incidents from all files
-            all_incidents = []
-            all_events = []
-            
-            for export in self.export_data:
-                all_incidents.extend(export.get('incidents', []))
-                all_events.extend(export.get('events', []))
-                
-            if not all_incidents:
-                messagebox.showinfo("No Incidents", "No incidents found in the export data.")
-                return
-                
-            # Perform analysis
-            self.analysis_results = {
-                'summary': self._analyze_summary(all_incidents, all_events),
-                'time_distribution': self._analyze_time_distribution(all_incidents),
-                'category_frequency': self._analyze_category_frequency(all_incidents),
-                'average_duration': self._analyze_average_duration(all_incidents),
-                'repeating_time_windows': self._analyze_repeating_time_windows(all_incidents),
-                'sequential_correlations': self._analyze_sequential_correlations(all_incidents)
-            }
-            
-            # Display results
-            self._display_results()
-            self.status_label.configure(text="Analysis complete!")
+        self.analysis_results, self.files_read = results, files - len(unreadable)
+        self.save_button.configure(state="normal")
+        text = f"{self.files_read} export files from {folder}"
+        if unreadable:
+            text += f". Skipped {len(unreadable)} that could not be read: {', '.join(unreadable[:3])}"
+        self.status_label.configure(text=text)
 
-        except (KeyError, ValueError, TypeError, AttributeError) as e:
-            messagebox.showerror("Analysis Error", f"Error during analysis:\n{e}")
-            self.status_label.configure(text="Analysis failed")
-            
-    def _analyze_summary(self, incidents: List[Dict], events: List[Dict]) -> Dict[str, Any]:
+        summary, length = results['summary'], results['length']
+        self._hours = [results['time_distribution'][f"{h:02d}"] for h in range(24)]
+        top = max(range(24), key=self._hours.__getitem__)
+        total = summary['total_incidents']
+        for name, value, note in (
+                ("count", f"{total:,}", f"{total / max(1, summary['days']):.0f} per day"),
+                ("days", str(summary['days']), summary['date_range']),
+                ("hour", f"{top:02d}:00 to {(top + 1) % 24:02d}:00", f"{self._hours[top]:,} incidents"),
+                ("length", format_length(length['all']['typical']), "half are shorter, half longer")):
+            for label, words in zip(self._tiles[name], (value, note)):
+                label.configure(text=words)
+        self._draw_hours()
+
+        self.kinds.delete(*self.kinds.get_children())
+        for category, count in sorted(results['category_frequency'].items(), key=lambda x: -x[1]):
+            spread = length.get(category, {})
+            self.kinds.insert("", "end", values=(
+                kind_name(category), f"{count:,}", f"{count / total:.0%}" if count / total >= .01 else "< 1%",
+                format_length(spread.get('typical')), format_length(spread.get('longest'))))
+        self.follows.delete(*self.follows.get_children())
+        for pair in results['sequential_correlations'][:12]:
+            first, then = pair['pattern'].split(" \u2192 ")
+            self.follows.insert("", "end", values=(
+                kind_name(first), kind_name(then), f"{pair['occurrences']:,}",
+                f"{pair['percentage']:.0f}%" if pair['percentage'] >= 1 else "< 1%"))
+
+    # ---------- Chart ----------
+
+    def _point_at(self, event: Any) -> None:
+        """Remember which hour the mouse is on, and show its number."""
+        left, right = self._plot_sides()
+        inside = left <= event.x < right and str(event.type) != "Leave"
+        hour = int((event.x - left) / (right - left) * 24) if inside else None
+        if hour != self._hover:
+            self._hover = hour
+            self._draw_hours()
+
+    def _plot_sides(self) -> tuple:
+        return 52, max(76, self.chart.winfo_width() - 12)
+
+    def _draw_hours(self) -> None:
+        """Draw the 24 bars at the canvas's present size."""
+        c = self.chart
+        c.delete("all")
+        if not self._hours or c.winfo_width() < 100:
+            return
+        left, right = self._plot_sides()
+        top, bottom = 26, c.winfo_height() - 24
+        step = _round_step(max(self._hours) / 4)
+        ceiling = step * max(1, -(-max(self._hours) // step))
+        small = (theme.FONT_FAMILY, 9)
+
+        def y(value: float) -> float:
+            return bottom - value / ceiling * (bottom - top)
+
+        for value in range(0, int(ceiling) + 1, step):
+            c.create_line(left, y(value), right, y(value), fill=theme.BORDER if value else theme.TEXT_FAINT)
+            c.create_text(left - 8, y(value), text=f"{value:,}", anchor="e", fill=theme.TEXT_FAINT, font=small)
+        slot = (right - left) / 24
+        peak = max(range(24), key=self._hours.__getitem__)
+        for hour, count in enumerate(self._hours):
+            x = left + hour * slot
+            on = hour == self._hover
+            if count:
+                c.create_rectangle(x + slot * .15, min(y(count), bottom - 2), x + slot * .85, bottom,
+                                   fill=theme.INFO if on else theme.ACCENT, outline="")
+            c.create_text(x + slot / 2, bottom + 12, text=f"{hour:02d}", font=small,
+                          fill=theme.TEXT if on else theme.TEXT_FAINT)
+            # The number of the busiest hour, and of the one under the mouse.
+            if on or (hour == peak and self._hover is None):
+                number = c.create_text(x + slot / 2, y(count) - 11, text=f"{count:,}",
+                                       fill=theme.TEXT, font=(theme.FONT_FAMILY, 9, "bold"))
+                # A patch behind it, so no grid line runs through the number.
+                c.create_rectangle(c.bbox(number), fill=theme.INSET, outline="")
+                c.tag_raise(number)
+
+    # ---------- Analysis ----------
+
+    def _analyze_summary(self, incidents: List[Dict]) -> Dict[str, Any]:
         """Generate summary statistics"""
         return {
             'total_incidents': len(incidents),
-            'total_events': len(events),
+            'days': len({(inc.get('start_time') or "")[:10] for inc in incidents}),
             'date_range': self._get_date_range(incidents),
             'unique_categories': len(set(inc.get('category', 'UNKNOWN') for inc in incidents))
         }
@@ -271,118 +396,50 @@ class NetworkPatternAnalyzer:
                 
         return sorted(correlation_patterns, key=lambda x: x['percentage'], reverse=True)
         
-    def _display_results(self):
-        """Display analysis results in the text area"""
-        self.results_text.configure(state="normal")
-        self.results_text.delete("1.0", tk.END)
-        
-        results = self.analysis_results
-        
-        # Summary
-        summary = results['summary']
-        self.results_text.insert(tk.END, "📊 SUMMARY\n", "heading")
-        self.results_text.insert(tk.END, "=" * 50 + "\n\n")
-        self.results_text.insert(tk.END, f"Total Incidents: {summary['total_incidents']}\n")
-        self.results_text.insert(tk.END, f"Total Events: {summary['total_events']}\n")
-        self.results_text.insert(tk.END, f"Date Range: {summary['date_range']}\n")
-        self.results_text.insert(tk.END, f"Unique Categories: {summary['unique_categories']}\n\n")
-        
-        # Time Distribution
-        self.results_text.insert(tk.END, "⏰ INCIDENTS PER HOUR\n", "heading")
-        self.results_text.insert(tk.END, "=" * 50 + "\n")
-        time_dist = results['time_distribution']
-        for hour in sorted(time_dist.keys()):
-            count = time_dist[hour]
-            bar = "█" * min(count, 20)  # Simple bar chart
-            self.results_text.insert(tk.END, f"{hour}:00 - {count:2d} {bar}\n")
-        self.results_text.insert(tk.END, "\n")
-        
-        # Category Frequency
-        self.results_text.insert(tk.END, "📈 CATEGORY FREQUENCY\n", "heading")
-        self.results_text.insert(tk.END, "=" * 50 + "\n")
-        cat_freq = results['category_frequency']
-        for category, count in sorted(cat_freq.items(), key=lambda x: x[1], reverse=True):
-            percentage = (count / summary['total_incidents']) * 100
-            self.results_text.insert(tk.END, f"{category}: {count} ({percentage:.1f}%)\n")
-        self.results_text.insert(tk.END, "\n")
-        
-        # Average Duration
-        self.results_text.insert(tk.END, "⏱️ AVERAGE DURATION BY CATEGORY\n", "heading")
-        self.results_text.insert(tk.END, "=" * 50 + "\n")
-        avg_dur = results['average_duration']
-        for category, duration in sorted(avg_dur.items(), key=lambda x: x[1], reverse=True):
-            minutes = duration / 60
-            self.results_text.insert(tk.END, f"{category}: {minutes:.1f} minutes\n")
-        self.results_text.insert(tk.END, "\n")
-        
-        # High Frequency Time Windows
-        self.results_text.insert(tk.END, "🔥 HIGH FREQUENCY TIME WINDOWS\n", "heading")
-        self.results_text.insert(tk.END, "=" * 50 + "\n")
-        high_freq = results['repeating_time_windows']
-        if high_freq:
-            for window in high_freq[:5]:  # Top 5
-                hour = window['hour']
-                incidents = window['incidents']
-                self.results_text.insert(tk.END, f"{hour:02d}:00-{hour:02d}:59 - {incidents} incidents (above average)\n")
-        else:
-            self.results_text.insert(tk.END, "No high-frequency time windows detected\n")
-        self.results_text.insert(tk.END, "\n")
-        
-        # Sequential Correlations
-        self.results_text.insert(tk.END, "🔗 SEQUENTIAL CORRELATIONS (within 10 minutes)\n", "heading")
-        self.results_text.insert(tk.END, "=" * 50 + "\n")
-        correlations = results['sequential_correlations']
-        if correlations:
-            for corr in correlations[:10]:  # Top 10
-                pattern = corr['pattern']
-                percentage = corr['percentage']
-                occurrences = corr['occurrences']
-                self.results_text.insert(tk.END, f"{pattern}: {percentage:.1f}% ({occurrences} cases)\n")
-        else:
-            self.results_text.insert(tk.END, "No sequential correlations detected\n")
-            
-        self.results_text.configure(state="disabled")
-        
-    def export_analysis(self):
-        """Export analysis results to JSON file"""
-        if not self.analysis_results:
-            messagebox.showwarning("No Analysis", "Please run analysis first.")
-            return
-            
-        try:
-            file_path = filedialog.asksaveasfilename(
-                defaultextension=".json",
-                filetypes=[("JSON files", "*.json")],
-                title="Save analysis results",
-                initialfile="network_pattern_analysis.json"
-            )
-            
-            if not file_path:
-                return
-                
-            # Prepare export data
-            export_data = {
-                'analysis_time': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                'export_files_analyzed': len(self.export_data),
-                'summary': self.analysis_results['summary'],
-                'patterns': {
-                    'time_distribution': self.analysis_results['time_distribution'],
-                    'category_frequency': self.analysis_results['category_frequency'],
-                    'average_duration_by_category': self.analysis_results['average_duration'],
-                    'high_frequency_time_windows': self.analysis_results['repeating_time_windows'],
-                    'sequential_correlations': self.analysis_results['sequential_correlations']
-                }
-            }
-            
-            with open(file_path, 'w', encoding='utf-8') as f:
-                json.dump(export_data, f, indent=2, ensure_ascii=False)
-                
-            messagebox.showinfo("Export Complete", f"Analysis results saved to:\n{file_path}")
-            self.status_label.configure(text="Analysis exported successfully")
+    def _analyze_length(self, incidents: List[Dict]) -> Dict[str, Dict[str, float]]:
+        """Return the typical (middle) and longest length, per category and for "all".
 
-        except (OSError, TypeError) as e:
-            messagebox.showerror("Export Error", f"Error exporting analysis:\n{e}")
-            
+        The average misleads here: one incident left open overnight outweighs
+        thousands that lasted two seconds.
+        """
+        lengths = defaultdict(list)
+        for inc in incidents:
+            seconds = self._calculate_duration_seconds(inc.get('start_time') or "", inc.get('end_time') or "")
+            if seconds is not None and seconds >= 0:
+                lengths[inc.get('category', 'UNKNOWN')].append(seconds)
+                lengths["all"].append(seconds)
+        spread = {name: {'typical': statistics.median(values), 'longest': max(values)}
+                  for name, values in lengths.items()}
+        spread.setdefault("all", {'typical': None, 'longest': None})
+        return spread
+
+    def export_analysis(self) -> None:
+        """Save the analysis as a JSON file."""
+        path = filedialog.asksaveasfilename(
+            parent=self.root, defaultextension=".json", filetypes=[("JSON files", "*.json")],
+            title="Save analysis", initialfile="network_pattern_analysis.json")
+        if not path:
+            return
+        results = self.analysis_results
+        try:
+            atomic_write_json(path, {
+                'analysis_time': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                'export_files_analyzed': self.files_read,
+                'summary': results['summary'],
+                'patterns': {
+                    'time_distribution': results['time_distribution'],
+                    'category_frequency': results['category_frequency'],
+                    'average_duration_by_category': results['average_duration'],
+                    'length_by_category': results['length'],
+                    'high_frequency_time_windows': results['repeating_time_windows'],
+                    'sequential_correlations': results['sequential_correlations']
+                }
+            })
+        except OSError as e:
+            messagebox.showerror("Save analysis", f"The file could not be saved:\n{e}", parent=self.root)
+            return
+        self.status_label.configure(text=f"Saved to {path}")
+
     # Helper methods
     @narrow_excepts(ValueError, TypeError, default=None)
     def _parse_timestamp(self, timestamp_str: str) -> datetime:
@@ -423,19 +480,33 @@ class NetworkPatternAnalyzer:
             return min_date
         else:
             return f"{min_date} to {max_date}"
-            
-    def run(self):
-        """Run the application"""
-        self.root.mainloop()
+
+
+def _round_step(rough: float) -> int:
+    """Return a round grid step (1, 2, 5, 10, 20, 50, ...) of at least *rough*."""
+    size = 1
+    while True:
+        for factor in (1, 2, 5):
+            if size * factor >= rough:
+                return size * factor
+        size *= 10
+
 
 def run_tool():
     """Tool entry point"""
     try:
-        app = NetworkPatternAnalyzer()
-        app.run()
+        # As a second window of the launcher's process, or as its own app. The
+        # app ends when this window closes.
+        alone = tk._default_root is None
+        root = ctk.CTk() if alone else ctk.CTkToplevel()
+        NetworkPatternAnalyzer(root)
+        root.after(100, root.lift)
+        if alone:
+            root.mainloop()
     except Exception as e:  # noqa: BLE001 - boundary: surface any startup fault to UI
         log.exception("Network Pattern Analyzer startup failed")
         messagebox.showerror("Network Pattern Analyzer", f"Startup error:\n{e}")
+
 
 if __name__ == "__main__":
     run_tool()

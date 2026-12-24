@@ -115,12 +115,8 @@ def _apply_ctk_theme() -> None:
     Safe no-op when customtkinter is not installed.
     """
     try:
-        import customtkinter as ctk  # noqa: WPS433
-    except Exception:
-        return
-    try:
-        ctk.set_appearance_mode("Dark")
-        ctk.set_default_color_theme("blue")
+        from tools._common.ui_theme import apply_app_theme  # noqa: WPS433
+        apply_app_theme()
     except Exception:
         # Theming is cosmetic — never fail the launch on this.
         pass

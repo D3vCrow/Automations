@@ -3,13 +3,14 @@
 import sys
 import threading
 import time
+import tkinter as tk
 from pathlib import Path
 from types import MappingProxyType
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from tools._common.threadsafe import BoundedDeque, SnapshotDict
+from tools._common.threadsafe import BoundedDeque, SnapshotDict, safe_after
 
 
 # ── BoundedDeque functional tests ─────────────────────────────────────────────
@@ -252,3 +253,97 @@ def test_bounded_deque_no_runtime_error_during_slow_iteration():
     t_reader.join(timeout=5)
 
     assert not errors, f"Reader raised RuntimeError or other exception: {errors}"
+
+
+# ── safe_after ────────────────────────────────────────────────────────────────
+# Regression cover for the "window closed mid-load" crash: a background thread
+# calling widget.after() after the main loop has exited raises
+# RuntimeError("main thread is not in main loop") out of tkinter._register, and
+# the traceback prints from the worker thread where no caller can catch it.
+# These tests use fake widgets, so they need no real Tk event loop.
+
+class _LiveWidget:
+    """Stand-in for a healthy Tk widget."""
+
+    def __init__(self):
+        self.scheduled = []
+
+    def after(self, delay_ms, callback):
+        self.scheduled.append((delay_ms, callback))
+        return f"after#{len(self.scheduled)}"
+
+
+class _RaisingWidget:
+    """Stand-in for a destroyed widget: ``.after()`` raises."""
+
+    def __init__(self, exc):
+        self._exc = exc
+        self.calls = 0
+
+    def after(self, delay_ms, callback):
+        self.calls += 1
+        raise self._exc
+
+
+def test_safe_after_schedules_on_live_widget():
+    w = _LiveWidget()
+
+    def sentinel():
+        pass
+
+    after_id = safe_after(w, 0, sentinel)
+    assert after_id == "after#1"
+    assert w.scheduled == [(0, sentinel)]
+
+
+def test_safe_after_swallows_runtime_error_from_dead_main_loop():
+    """The exact failure reported from claude_usage_monitor._bg_load."""
+    w = _RaisingWidget(RuntimeError("main thread is not in main loop"))
+    assert safe_after(w, 0, lambda: None) is None
+    assert w.calls == 1
+
+
+def test_safe_after_swallows_tcl_error():
+    w = _RaisingWidget(tk.TclError('can not invoke "after" command'))
+    assert safe_after(w, 0, lambda: None) is None
+
+
+def test_safe_after_swallows_attribute_error_on_none_widget():
+    """Widget torn down to None, or never built."""
+    assert safe_after(None, 0, lambda: None) is None
+
+
+def test_safe_after_does_not_swallow_unrelated_errors():
+    """A bug in the caller must still surface - only teardown is silenced."""
+    w = _RaisingWidget(ValueError("bad delay"))
+    try:
+        safe_after(w, 0, lambda: None)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("ValueError should propagate, not be swallowed")
+
+
+def test_safe_after_does_not_invoke_callback():
+    """Scheduling only - the callback must not run on the worker thread."""
+    ran = []
+    w = _LiveWidget()
+    safe_after(w, 0, lambda: ran.append(1))
+    assert ran == []
+
+
+def test_safe_after_from_worker_thread_does_not_raise():
+    """End-to-end shape: worker thread plus dead widget leaves no traceback."""
+    w = _RaisingWidget(RuntimeError("main thread is not in main loop"))
+    errors: list = []
+
+    def worker():
+        try:
+            safe_after(w, 0, lambda: None)
+        except BaseException as exc:  # noqa: BLE001 - test asserts nothing escapes
+            errors.append(exc)
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    t.join(timeout=5)
+    assert not errors, f"safe_after leaked out of the worker thread: {errors}"

@@ -14,9 +14,13 @@ import subprocess
 import platform
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
-from typing import List, Dict, Tuple, Optional, Any
+from typing import List, Dict, Tuple, Optional, Any, Set
 
+from tools._common import ui_theme as theme
+from tools._common.fast_procs import CpuMeter, list_processes
+from tools._common.fast_walk import dir_size, walk_files
 from tools._common.threadsafe import BoundedDeque, SnapshotDict
+from tools._common.tree_sync import sync_rows
 
 import tkinter as tk
 from tkinter import ttk, messagebox
@@ -44,21 +48,21 @@ except ImportError:
 # ─────────────────────────────────────────────
 
 TOOL_NAME = "System Health Monitor"
-TOOL_DESCRIPTION = "Real-time CPU, RAM, disk, GPU monitoring with process manager and alerts"
+TOOL_DESCRIPTION = "Live CPU, memory, disk and graphics card, with a process list."
 
 _CNW = 0x08000000  # CREATE_NO_WINDOW
 
 # Colors
-C_GREEN  = "#00FF88"
-C_YELLOW = "#FFD700"
-C_RED    = "#FF4444"
-C_CYAN   = "#00BFFF"
-C_ORANGE = "#FFA500"
-C_GRAY   = "#888888"
-C_WHITE  = "#FFFFFF"
-CARD_BG  = "#1e1e1e"
-CANVAS_BG = "#1a1a1a"
-TREE_BG  = "#2b2b2b"
+C_GREEN  = theme.GOOD
+C_YELLOW = theme.WARN
+C_RED    = theme.BAD
+C_CYAN   = theme.INFO
+C_ORANGE = theme.WARN
+C_GRAY   = theme.TEXT_FAINT
+C_WHITE  = theme.TEXT
+CARD_BG  = theme.SURFACE
+CANVAS_BG = theme.INSET
+TREE_BG  = theme.SURFACE
 
 # ─────────────────────────────────────────────
 # Utilities
@@ -165,6 +169,11 @@ class Alert:
 # Engine
 # ─────────────────────────────────────────────
 
+def _is_skipped_dir(name: str) -> bool:
+    """True for hidden and system folders the large-file scan leaves out."""
+    return name.startswith('.') or name.lower() in ('$recycle.bin', 'system volume information')
+
+
 class SystemHealthEngine:
     def __init__(self):
         self.max_samples = 1800  # 30 min at 1s
@@ -180,10 +189,17 @@ class SystemHealthEngine:
         self._cpu_temp_method: Optional[str] = None  # "ohm", "wmi", None
         self._cpu_temp_tested = False
 
+        # Last sensor readings (GPU temp, GPU usage, CPU temp). Reading them
+        # starts a process each time, so refresh_sensors() runs in its own loop
+        # and collect_sample() only copies the latest values.
+        self._sensors: Tuple[Optional[float], Optional[float], Optional[float]] = (None, None, None)
+
         # Delta tracking
         self._prev_disk_io: Optional[Any] = None
         self._prev_net_io: Optional[Any] = None
         self._prev_time: float = time.time()
+
+        self._cpu_meter = CpuMeter()
 
         # Alert cooldowns
         self._alert_cooldown: Dict[str, float] = {}
@@ -257,12 +273,9 @@ class SystemHealthEngine:
         except _PSUTIL_OR_OS:
             pass
 
-        # GPU
-        gpu = self._get_gpu_info()
-        s.gpu_temp, s.gpu_usage, s.gpu_name = gpu
-
-        # CPU temp
-        s.cpu_temp = self._get_cpu_temp()
+        # GPU and CPU temperature (kept fresh by refresh_sensors)
+        s.gpu_temp, s.gpu_usage, s.cpu_temp = self._sensors
+        s.gpu_name = self._gpu_name
 
         # Uptime
         try:
@@ -272,6 +285,13 @@ class SystemHealthEngine:
 
         self.samples.append(s)
         return s
+
+    def refresh_sensors(self) -> None:
+        """Read GPU and CPU temperature. Slow (up to seconds): never on the UI thread."""
+        gpu_temp, gpu_usage, _name = self._get_gpu_info()
+        # Show the GPU at once; the first CPU temperature check takes longer.
+        self._sensors = (gpu_temp, gpu_usage, self._sensors[2])
+        self._sensors = (gpu_temp, gpu_usage, self._get_cpu_temp())
 
     def _get_gpu_info(self) -> Tuple[Optional[float], Optional[float], Optional[str]]:
         if not self._gpu_available:
@@ -417,32 +437,26 @@ class SystemHealthEngine:
     # ── Processes ──
 
     def get_processes(self) -> List[Dict]:
-        procs = []
-        for p in psutil.process_iter(['pid', 'name', 'cpu_percent', 'memory_info',
-                                       'memory_percent', 'status', 'exe']):
-            try:
-                info = p.info
-                pid = info['pid']
-                # Skip System Idle Process (PID 0) — shows misleading 2400% on multi-core
-                if pid == 0:
-                    continue
-                mi = info.get('memory_info')
-                ram_mb = mi.rss / (1024 * 1024) if mi else 0
-                # psutil.cpu_percent() already returns value in [0, 100*num_cores]; clamp to [0, 100]
-                raw_cpu = info.get('cpu_percent', 0) or 0.0
-                norm_cpu = min(raw_cpu, 100.0)
-                procs.append({
-                    "pid": pid,
-                    "name": info.get('name', '?'),
-                    "cpu": round(norm_cpu, 1),
-                    "ram_mb": ram_mb,
-                    "ram_pct": info.get('memory_percent', 0) or 0,
-                    "status": info.get('status', '?'),
-                    "path": info.get('exe') or "",
-                })
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-                continue
-        return procs
+        running = list_processes()
+        cpu = self._cpu_meter.update(running, time.perf_counter())
+        total_ram = psutil.virtual_memory().total
+        # The meter counts 100 per core. Shown as a share of the whole PC, like
+        # Task Manager, so that the list adds up to the CPU number on the overview.
+        cores = psutil.cpu_count() or 1
+        return [
+            {
+                "pid": p.pid,
+                "name": p.name or "?",
+                "cpu": round(min(cpu[p.pid] / cores, 100.0), 1),
+                "ram_mb": p.rss / (1024 * 1024),
+                "ram_pct": 100 * p.rss / total_ram,
+                "status": "stopped" if p.suspended else "running",
+                "path": p.exe,
+            }
+            for p in running
+            # Skip System Idle Process (PID 0) — shows misleading 2400% on multi-core
+            if p.pid != 0
+        ]
 
     # ── Startup ──
 
@@ -568,26 +582,12 @@ class SystemHealthEngine:
         for base in paths:
             if not os.path.isdir(base):
                 continue
-            try:
-                for root, dirs, files in os.walk(base):
-                    if callback:
-                        callback(root)
-                    # Skip system/hidden dirs
-                    dirs[:] = [d for d in dirs if not d.startswith('.') and
-                               d.lower() not in ('$recycle.bin', 'system volume information')]
-                    for f in files:
-                        try:
-                            fp = os.path.join(root, f)
-                            sz = os.path.getsize(fp)
-                            if sz >= min_bytes:
-                                results.append({
-                                    "path": fp, "size": sz,
-                                    "modified": os.path.getmtime(fp)
-                                })
-                        except (OSError, PermissionError):
-                            continue
-            except (OSError, PermissionError):
-                continue
+            for entry, st in walk_files(base, skip_dir=_is_skipped_dir, on_dir=callback):
+                if st.st_size >= min_bytes:
+                    results.append({
+                        "path": entry.path, "size": st.st_size,
+                        "modified": st.st_mtime
+                    })
         results.sort(key=lambda x: x["size"], reverse=True)
         return results[:200]
 
@@ -611,20 +611,8 @@ class SystemHealthEngine:
         if os.path.isdir(prefetch):
             locations.append(("Windows Prefetch", prefetch))
 
-        results = []
-        for name, path in locations:
-            try:
-                total = 0
-                for root, dirs, files in os.walk(path):
-                    for f in files:
-                        try:
-                            total += os.path.getsize(os.path.join(root, f))
-                        except (OSError, PermissionError):
-                            pass
-                results.append({"name": name, "path": path, "size": total})
-            except (OSError, PermissionError):
-                results.append({"name": name, "path": path, "size": 0})
-        return results
+        return [{"name": name, "path": path, "size": dir_size(path)}
+                for name, path in locations]
 
     # ── System info ──
 
@@ -660,9 +648,13 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         self.running = True
         self.engine = SystemHealthEngine()
 
-        # Queues
+        # Queues. Folder scans take many seconds, so they get their own worker:
+        # sharing one would stop the live readings until the scan is done.
         self.work_q: queue.Queue = queue.Queue()
+        self.scan_q: queue.Queue = queue.Queue()
         self.result_q: queue.Queue = queue.Queue()
+        # Timer jobs still waiting or running; the timer never queues a second.
+        self._pending_jobs: Set[str] = set()
 
         # Chart data
         self._chart_window = 300  # seconds
@@ -678,9 +670,10 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         self._apply_tree_style()
         self._build_ui()
 
-        # Start worker
-        t = threading.Thread(target=self._worker_loop, daemon=True)
-        t.start()
+        # Start workers: live readings, and slow folder scans
+        for jobs in (self.work_q, self.scan_q):
+            threading.Thread(target=self._worker_loop, args=(jobs,), daemon=True).start()
+        threading.Thread(target=self._sensor_loop, daemon=True).start()
 
         # Prime CPU percent (first call always returns 0)
         psutil.cpu_percent(interval=None)
@@ -692,19 +685,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
     # ── Tree style (dark) ──
 
     def _apply_tree_style(self):
-        style = ttk.Style()
-        style.theme_use("clam")
-        style.configure("Treeview",
-            background=TREE_BG, foreground=C_WHITE, fieldbackground=TREE_BG,
-            font=("Segoe UI", 9), rowheight=22, borderwidth=0)
-        style.configure("Treeview.Heading",
-            background="#333333", foreground=C_WHITE,
-            font=("Segoe UI", 9, "bold"), borderwidth=1, relief="flat")
-        style.map("Treeview",
-            background=[('selected', '#1f538d')],
-            foreground=[('selected', C_WHITE)])
-        style.map("Treeview.Heading",
-            background=[('active', '#444444')])
+        theme.apply_dark_treeview_style(self)
 
     # ── Build UI ──
 
@@ -712,7 +693,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         self.pack(fill="both", expand=True)
 
         # Notebook
-        self.nb = ctk.CTkTabview(self)
+        self.nb = ctk.CTkTabview(self, command=self._on_tab_change)
         self.nb.pack(fill="both", expand=True, padx=6, pady=6)
 
         self.tab_overview = self.nb.add("Overview")
@@ -747,7 +728,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
             ("CPU Temp", "cpu_temp", C_ORANGE),
             ("RAM Used", "ram_used", C_YELLOW),
             ("RAM %", "ram_pct", C_YELLOW),
-            ("Disk C:", "disk_c", "#FF6347"),
+            ("Disk C:", "disk_c", C_RED),
             ("GPU Temp", "gpu_temp", C_ORANGE),
             ("Net Down", "net_down", C_GREEN),
             ("Uptime", "uptime", C_GRAY),
@@ -757,7 +738,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
             card = ctk.CTkFrame(dash, fg_color=CARD_BG, corner_radius=8)
             card.grid(row=0, column=i, padx=3, pady=3, sticky="nsew")
             dash.columnconfigure(i, weight=1)
-            ctk.CTkLabel(card, text=title, font=("Segoe UI", 9),
+            ctk.CTkLabel(card, text=title, font=("Segoe UI", 11),
                          text_color=C_GRAY).pack(pady=(6, 0))
             lbl = ctk.CTkLabel(card, text="--", font=("Segoe UI", 20, "bold"),
                                text_color=color)
@@ -768,7 +749,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         chart_frame = ctk.CTkFrame(scroll, fg_color=CARD_BG, corner_radius=8)
         chart_frame.pack(fill="x", padx=4, pady=4)
         ctk.CTkLabel(chart_frame, text="Live — Last 5 Minutes",
-                     font=("Segoe UI", 10), text_color=C_GRAY).pack(anchor="w", padx=10, pady=(4, 0))
+                     font=("Segoe UI", 12), text_color=C_GRAY).pack(anchor="w", padx=10, pady=(4, 0))
         self.live_chart = tk.Canvas(chart_frame, height=200, bg=CANVAS_BG, highlightthickness=0)
         self.live_chart.pack(fill="x", padx=8, pady=(2, 8))
         self._chart_width = 800
@@ -788,10 +769,10 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         for idx, (label, key) in enumerate(info_items):
             row = idx // 2
             col = (idx % 2) * 2
-            ctk.CTkLabel(info_frame, text=f"{label}:", font=("Segoe UI", 10, "bold"),
+            ctk.CTkLabel(info_frame, text=f"{label}:", font=("Segoe UI", 12, "bold"),
                          text_color=C_GRAY).grid(row=row, column=col, padx=(10, 4),
                                                   pady=2, sticky="w")
-            val = ctk.CTkLabel(info_frame, text="--", font=("Segoe UI", 10),
+            val = ctk.CTkLabel(info_frame, text="--", font=("Segoe UI", 12),
                                text_color=C_WHITE)
             val.grid(row=row, column=col + 1, padx=(0, 20), pady=2, sticky="w")
             self.sys_info_labels[key] = val
@@ -819,13 +800,17 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         self._proc_search.pack(side="left", padx=(0, 8))
         self._proc_search.bind("<KeyRelease>", lambda e: self._apply_proc_filter())
 
-        self._proc_count_lbl = ctk.CTkLabel(top, text="0 processes", font=("Segoe UI", 10),
+        self._proc_count_lbl = ctk.CTkLabel(top, text="0 processes", font=("Segoe UI", 12),
                                              text_color=C_GRAY)
         self._proc_count_lbl.pack(side="left", padx=8)
+        ctk.CTkLabel(top, text="CPU % is the share of the whole PC", font=("Segoe UI", 11),
+                     text_color=theme.TEXT_FAINT).pack(side="left", padx=8)
 
         ctk.CTkButton(top, text="Refresh", width=80, command=self._request_processes).pack(side="right", padx=4)
-        ctk.CTkButton(top, text="Kill Selected", width=100, fg_color="#992222",
-                      hover_color="#cc3333", command=self._kill_selected_process).pack(side="right", padx=4)
+        self._kill_btn = ctk.CTkButton(top, text="Kill Selected", width=100, fg_color=theme.DANGER,
+                                       hover_color=theme.DANGER_HOVER, command=self._kill_selected_process,
+                                       state="disabled")
+        self._kill_btn.pack(side="right", padx=4)
 
         # Treeview
         cols = ("pid", "name", "cpu", "ram_mb", "ram_pct", "status", "path")
@@ -848,12 +833,14 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         vsb.pack(side="right", fill="y")
 
         # Context menu
-        self._proc_menu = tk.Menu(self.proc_tree, tearoff=0, bg="#333", fg="white",
-                                   activebackground="#555", activeforeground="white")
+        self._proc_menu = tk.Menu(self.proc_tree, tearoff=0, bg=theme.CONTROL, fg=theme.TEXT,
+                                   activebackground=theme.ACCENT, activeforeground="white")
         self._proc_menu.add_command(label="Kill Process", command=self._kill_selected_process)
         self._proc_menu.add_command(label="Open File Location", command=self._open_proc_location)
         self._proc_menu.add_command(label="Copy PID", command=self._copy_proc_pid)
         self.proc_tree.bind("<Button-3>", self._show_proc_menu)
+        self.proc_tree.bind("<<TreeviewSelect>>", lambda _e: self._kill_btn.configure(
+            state="normal" if self.proc_tree.selection() else "disabled"))
 
         # Store full process list for filtering
         self._all_procs: List[Dict] = []
@@ -878,13 +865,14 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
     def _populate_proc_tree(self, procs: List[Dict]):
         self._all_procs = procs
-        self.proc_tree.delete(*self.proc_tree.get_children())
 
         # Filter
         filt = self._proc_filter
         filtered = procs
         if filt:
             filtered = [p for p in procs if filt in p["name"].lower() or filt in str(p["pid"])]
+        else:
+            filtered = list(procs)
 
         # Sort
         col = self._proc_sort_col
@@ -899,13 +887,16 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
         filtered.sort(key=sort_key, reverse=self._proc_sort_rev)
 
-        for p in filtered[:500]:  # cap display
-            self.proc_tree.insert("", "end", values=(
+        # Row id = PID, so the selected process stays selected across refreshes.
+        sync_rows(self.proc_tree, [
+            (f"pid-{p['pid']}", (
                 p["pid"], p["name"],
                 f"{p['cpu']:.1f}", f"{p['ram_mb']:.0f}",
                 f"{p['ram_pct']:.1f}", p["status"],
                 p["path"]
-            ))
+            ), ())
+            for p in filtered[:500]  # cap display
+        ])
         self._proc_count_lbl.configure(text=f"{len(filtered)} processes")
 
     def _kill_selected_process(self):
@@ -919,7 +910,11 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                 f"Kill {name} (PID {pid})?\nThis may cause data loss."):
             return
         try:
-            psutil.Process(pid).kill()
+            process = psutil.Process(pid)
+            if process.name().lower() != name.lower():  # it ended, and Windows gave its number to another
+                messagebox.showinfo("Kill Process", f"{name} (PID {pid}) has already ended.")
+                return
+            process.kill()
             messagebox.showinfo("Process Killed", f"{name} (PID {pid}) has been killed.")
             self._request_processes()
         except _PSUTIL_OR_OS as e:
@@ -961,13 +956,13 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         # Disk I/O card
         io_card = ctk.CTkFrame(scroll, fg_color=CARD_BG, corner_radius=8)
         io_card.pack(fill="x", pady=4)
-        ctk.CTkLabel(io_card, text="Disk I/O", font=("Segoe UI", 11, "bold"),
+        ctk.CTkLabel(io_card, text="Disk I/O", font=("Segoe UI", 12, "bold"),
                      text_color=C_WHITE).pack(anchor="w", padx=10, pady=(6, 0))
         io_row = ctk.CTkFrame(io_card, fg_color="transparent")
         io_row.pack(fill="x", padx=10, pady=(0, 8))
-        self.disk_read_lbl = ctk.CTkLabel(io_row, text="Read: --", font=("Segoe UI", 10))
+        self.disk_read_lbl = ctk.CTkLabel(io_row, text="Read: --", font=("Segoe UI", 12))
         self.disk_read_lbl.pack(side="left", padx=(0, 20))
-        self.disk_write_lbl = ctk.CTkLabel(io_row, text="Write: --", font=("Segoe UI", 10))
+        self.disk_write_lbl = ctk.CTkLabel(io_row, text="Write: --", font=("Segoe UI", 12))
         self.disk_write_lbl.pack(side="left")
 
         # Large files section
@@ -975,9 +970,9 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         lf_card.pack(fill="x", pady=4)
         lf_top = ctk.CTkFrame(lf_card, fg_color="transparent")
         lf_top.pack(fill="x", padx=10, pady=(6, 4))
-        ctk.CTkLabel(lf_top, text="Large Files Finder", font=("Segoe UI", 11, "bold"),
+        ctk.CTkLabel(lf_top, text="Large Files Finder", font=("Segoe UI", 12, "bold"),
                      text_color=C_WHITE).pack(side="left")
-        self._lf_status = ctk.CTkLabel(lf_top, text="", font=("Segoe UI", 9),
+        self._lf_status = ctk.CTkLabel(lf_top, text="", font=("Segoe UI", 11),
                                         text_color=C_GRAY)
         self._lf_status.pack(side="left", padx=10)
         ctk.CTkButton(lf_top, text="Scan", width=70,
@@ -998,14 +993,16 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         # Temp files section
         temp_card = ctk.CTkFrame(scroll, fg_color=CARD_BG, corner_radius=8)
         temp_card.pack(fill="x", pady=4)
-        ctk.CTkLabel(temp_card, text="Temporary Files", font=("Segoe UI", 11, "bold"),
+        ctk.CTkLabel(temp_card, text="Temporary Files", font=("Segoe UI", 12, "bold"),
                      text_color=C_WHITE).pack(anchor="w", padx=10, pady=(6, 0))
         self.temp_frame = ctk.CTkFrame(temp_card, fg_color="transparent")
         self.temp_frame.pack(fill="x", padx=10, pady=(0, 8))
-        self._temp_labels: List[ctk.CTkLabel] = []
-
-        # Load temp sizes on tab open
-        self.after(1000, self._load_temp_sizes)
+        measuring = ctk.CTkLabel(self.temp_frame, text="Measuring...",
+                                 font=("Segoe UI", 12), text_color=C_GRAY)
+        measuring.pack(anchor="w")
+        # The sizes are loaded when the tab first opens, see _on_tab_change
+        self._temp_labels: List[Any] = [measuring]
+        self._temp_sizes_asked = False
 
     def _update_drive_bars(self, disk_usage: Dict):
         # Create/update bars for each drive
@@ -1016,9 +1013,9 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                 top_row = ctk.CTkFrame(card, fg_color="transparent")
                 top_row.pack(fill="x", padx=10, pady=(6, 2))
                 drive_lbl = ctk.CTkLabel(top_row, text=f"{drive}\\",
-                    font=("Segoe UI", 11, "bold"), text_color=C_WHITE)
+                    font=("Segoe UI", 12, "bold"), text_color=C_WHITE)
                 drive_lbl.pack(side="left")
-                info_lbl = ctk.CTkLabel(top_row, text="", font=("Segoe UI", 9),
+                info_lbl = ctk.CTkLabel(top_row, text="", font=("Segoe UI", 11),
                                          text_color=C_GRAY)
                 info_lbl.pack(side="right")
                 bar = ctk.CTkProgressBar(card, height=18, corner_radius=4)
@@ -1038,6 +1035,9 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                 text=f"{fmt_size(info['used'])} / {fmt_size(info['total'])} ({info['percent']:.0f}%) — {fmt_size(info['free'])} free")
 
     def _start_large_file_scan(self):
+        if "large_files" in self._pending_jobs:
+            return
+        self._pending_jobs.add("large_files")
         self._lf_status.configure(text="Scanning...")
         user = os.path.expanduser("~")
         paths = [
@@ -1046,10 +1046,10 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
             os.path.join(user, "Downloads"),
             os.path.join(user, "Videos"),
         ]
-        self.work_q.put_nowait(("large_files", paths, 100))
+        self.scan_q.put_nowait(("large_files", paths, 100))
 
     def _load_temp_sizes(self):
-        self.work_q.put_nowait(("temp_sizes",))
+        self.scan_q.put_nowait(("temp_sizes",))
 
     # ── Startup Tab ──
 
@@ -1062,10 +1062,10 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         ctk.CTkButton(top, text="Refresh", width=80,
                       command=self._request_startup).pack(side="left", padx=4)
         ctk.CTkButton(top, text="Enable Selected", width=120,
-                      fg_color="#226622", hover_color="#338833",
+                      fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
                       command=lambda: self._toggle_startup_sel(True)).pack(side="left", padx=4)
         ctk.CTkButton(top, text="Disable Selected", width=120,
-                      fg_color="#992222", hover_color="#cc3333",
+                      fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
                       command=lambda: self._toggle_startup_sel(False)).pack(side="left", padx=4)
         ctk.CTkButton(top, text="Open Location", width=110,
                       command=self._open_startup_location).pack(side="left", padx=4)
@@ -1081,7 +1081,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         for col, hdr, w in zip(cols, headers, widths):
             self.startup_tree.heading(col, text=hdr)
             self.startup_tree.column(col, width=w, stretch=(col == "command"))
-        self.startup_tree.tag_configure("disabled", foreground="#666666")
+        self.startup_tree.tag_configure("disabled", foreground=theme.TEXT_FAINT)
 
         vsb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.startup_tree.yview)
         self.startup_tree.configure(yscrollcommand=vsb.set)
@@ -1142,17 +1142,17 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         scroll.pack(fill="both", expand=True, padx=6, pady=6)
 
         # Active alerts
-        self.active_alert_frame = ctk.CTkFrame(scroll, fg_color="#331111", corner_radius=8)
+        self.active_alert_frame = ctk.CTkFrame(scroll, fg_color=theme.BAD_TINT, corner_radius=8)
         self.active_alert_frame.pack(fill="x", pady=(0, 4))
         self.active_alert_lbl = ctk.CTkLabel(self.active_alert_frame,
-            text="No active alerts", font=("Segoe UI", 11, "bold"),
+            text="No active alerts", font=("Segoe UI", 12, "bold"),
             text_color=C_GREEN)
         self.active_alert_lbl.pack(padx=10, pady=8)
 
         # Threshold config
         thresh_card = ctk.CTkFrame(scroll, fg_color=CARD_BG, corner_radius=8)
         thresh_card.pack(fill="x", pady=4)
-        ctk.CTkLabel(thresh_card, text="Alert Thresholds", font=("Segoe UI", 11, "bold"),
+        ctk.CTkLabel(thresh_card, text="Alert Thresholds", font=("Segoe UI", 12, "bold"),
                      text_color=C_WHITE).pack(anchor="w", padx=10, pady=(6, 4))
 
         thresh_grid = ctk.CTkFrame(thresh_card, fg_color="transparent")
@@ -1171,12 +1171,12 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         for idx, (label, key, default, mn, mx) in enumerate(thresholds):
             row = idx // 2
             col = (idx % 2) * 3
-            ctk.CTkLabel(thresh_grid, text=label, font=("Segoe UI", 9),
+            ctk.CTkLabel(thresh_grid, text=label, font=("Segoe UI", 11),
                          text_color=C_GRAY).grid(row=row, column=col, padx=4, pady=2, sticky="w")
             var = tk.IntVar(value=default)
             spin = tk.Spinbox(thresh_grid, from_=mn, to=mx, textvariable=var, width=5,
-                              bg="#333", fg="white", insertbackground="white",
-                              buttonbackground="#444", font=("Segoe UI", 9))
+                              bg=theme.CONTROL, fg=theme.TEXT, insertbackground="white",
+                              buttonbackground=theme.CONTROL, font=("Segoe UI", 9))
             spin.grid(row=row, column=col + 1, padx=4, pady=2)
             self._thresh_vars[key] = var
             thresh_grid.columnconfigure(col + 2, weight=1)
@@ -1189,7 +1189,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         hist_card.pack(fill="x", pady=4)
         hist_top = ctk.CTkFrame(hist_card, fg_color="transparent")
         hist_top.pack(fill="x", padx=10, pady=(6, 4))
-        ctk.CTkLabel(hist_top, text="Alert History", font=("Segoe UI", 11, "bold"),
+        ctk.CTkLabel(hist_top, text="Alert History", font=("Segoe UI", 12, "bold"),
                      text_color=C_WHITE).pack(side="left")
         ctk.CTkButton(hist_top, text="Clear", width=60,
                       command=self._clear_alerts).pack(side="right")
@@ -1209,8 +1209,13 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         self.alert_tree.pack(fill="x", padx=10, pady=(0, 8))
 
     def _apply_thresholds(self):
-        for key, var in self._thresh_vars.items():
-            self.engine.thresholds[key] = var.get()
+        try:
+            new = {key: var.get() for key, var in self._thresh_vars.items()}
+        except tk.TclError:
+            messagebox.showwarning("Thresholds", "Every threshold must be a whole number.")
+            return
+        for key, value in new.items():
+            self.engine.thresholds[key] = value
         messagebox.showinfo("Thresholds", "Alert thresholds updated.")
 
     def _clear_alerts(self):
@@ -1227,14 +1232,14 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         # Monitoring settings
         mon_card = ctk.CTkFrame(scroll, fg_color=CARD_BG, corner_radius=8)
         mon_card.pack(fill="x", pady=4)
-        ctk.CTkLabel(mon_card, text="Monitoring Settings", font=("Segoe UI", 11, "bold"),
+        ctk.CTkLabel(mon_card, text="Monitoring Settings", font=("Segoe UI", 12, "bold"),
                      text_color=C_WHITE).pack(anchor="w", padx=10, pady=(6, 4))
 
         row1 = ctk.CTkFrame(mon_card, fg_color="transparent")
         row1.pack(fill="x", padx=10, pady=(0, 4))
-        ctk.CTkLabel(row1, text="Refresh interval:", font=("Segoe UI", 10)).pack(side="left")
+        ctk.CTkLabel(row1, text="Refresh interval:", font=("Segoe UI", 12)).pack(side="left")
         self._interval_var = tk.IntVar(value=2)
-        self._interval_lbl = ctk.CTkLabel(row1, text="2s", font=("Segoe UI", 10, "bold"),
+        self._interval_lbl = ctk.CTkLabel(row1, text="2s", font=("Segoe UI", 12, "bold"),
                                            text_color=C_CYAN)
         self._interval_lbl.pack(side="right", padx=10)
         interval_slider = ctk.CTkSlider(row1, from_=1, to=10, number_of_steps=9,
@@ -1246,22 +1251,22 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         # Chart settings
         chart_card = ctk.CTkFrame(scroll, fg_color=CARD_BG, corner_radius=8)
         chart_card.pack(fill="x", pady=4)
-        ctk.CTkLabel(chart_card, text="Chart Settings", font=("Segoe UI", 11, "bold"),
+        ctk.CTkLabel(chart_card, text="Chart Settings", font=("Segoe UI", 12, "bold"),
                      text_color=C_WHITE).pack(anchor="w", padx=10, pady=(6, 4))
 
         chart_row = ctk.CTkFrame(chart_card, fg_color="transparent")
         chart_row.pack(fill="x", padx=10, pady=(0, 8))
-        ctk.CTkLabel(chart_row, text="Time window:", font=("Segoe UI", 10)).pack(side="left")
-        chart_btns = ctk.CTkFrame(chart_row, fg_color="transparent")
-        chart_btns.pack(side="left", padx=10)
-        for sec, label in [(60, "1 min"), (300, "5 min"), (600, "10 min"), (1800, "30 min")]:
-            ctk.CTkButton(chart_btns, text=label, width=60,
-                command=lambda s=sec: setattr(self, '_chart_window', s)).pack(side="left", padx=2)
+        ctk.CTkLabel(chart_row, text="Time window:", font=("Segoe UI", 12)).pack(side="left")
+        windows = {"1 min": 60, "5 min": 300, "10 min": 600, "30 min": 1800}
+        chart_choice = ctk.CTkSegmentedButton(chart_row, values=list(windows),
+            command=lambda label: setattr(self, '_chart_window', windows[label]))
+        chart_choice.set(next(label for label, sec in windows.items() if sec == self._chart_window))
+        chart_choice.pack(side="left", padx=10)
 
         # GPU settings
         gpu_card = ctk.CTkFrame(scroll, fg_color=CARD_BG, corner_radius=8)
         gpu_card.pack(fill="x", pady=4)
-        ctk.CTkLabel(gpu_card, text="GPU Monitoring", font=("Segoe UI", 11, "bold"),
+        ctk.CTkLabel(gpu_card, text="GPU Monitoring", font=("Segoe UI", 12, "bold"),
                      text_color=C_WHITE).pack(anchor="w", padx=10, pady=(6, 4))
         self._gpu_enabled_var = tk.BooleanVar(value=True)
         ctk.CTkCheckBox(gpu_card, text="Enable nvidia-smi polling",
@@ -1271,10 +1276,10 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
     # ── Worker thread ──
 
-    def _worker_loop(self):
+    def _worker_loop(self, jobs: queue.Queue):
         while self.running:
             try:
-                job = self.work_q.get(timeout=0.3)
+                job = jobs.get(timeout=0.3)
             except queue.Empty:
                 continue
             try:
@@ -1296,20 +1301,42 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                     self.result_q.put(("startup", items))
             except _PSUTIL_OR_OS:
                 pass
+            finally:
+                self._pending_jobs.discard(job[0])
+
+    def _sensor_loop(self):
+        """Keep the temperatures fresh without holding up the live readings."""
+        while self.running:
+            self.engine.refresh_sensors()
+            time.sleep(4)
 
     def _tick(self):
         if not self.running:
             return
-        self.work_q.put_nowait(("sample",))
+        self._queue_once("sample")
         self._tick_counter += 1
         # Auto-refresh processes every 3rd tick when tab is visible
         if self._tick_counter % 3 == 0:
-            try:
-                if self.nb.get() == "Processes":
-                    self.work_q.put_nowait(("processes",))
-            except tk.TclError:
-                pass
+            self._on_tab_change()
         self.after(self._refresh_ms, self._tick)
+
+    def _queue_once(self, kind: str):
+        """Queue a live job unless the same job is still waiting or running."""
+        if kind not in self._pending_jobs:
+            self._pending_jobs.add(kind)
+            self.work_q.put_nowait((kind,))
+
+    def _on_tab_change(self):
+        """Load what the open tab shows: the process list, or once the TEMP sizes."""
+        try:
+            tab = self.nb.get()
+            if tab == "Processes":
+                self._queue_once("processes")
+            elif tab == "Disk" and not self._temp_sizes_asked:
+                self._temp_sizes_asked = True
+                self._load_temp_sizes()
+        except tk.TclError:
+            pass
 
     def _process_queue(self):
         try:
@@ -1401,12 +1428,12 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                 active.append(f"{drive}: {info['free'] / (1024**3):.0f} GB free")
 
         if active:
-            self.active_alert_frame.configure(fg_color="#441111")
+            self.active_alert_frame.configure(fg_color=theme.BAD_TINT)
             self.active_alert_lbl.configure(
                 text="⚠ ACTIVE: " + " | ".join(active),
                 text_color=C_RED)
         else:
-            self.active_alert_frame.configure(fg_color="#112211")
+            self.active_alert_frame.configure(fg_color=theme.GOOD_TINT)
             self.active_alert_lbl.configure(text="✓ All systems normal", text_color=C_GREEN)
 
     # ── Chart ──
@@ -1440,9 +1467,9 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         # Grid lines and Y labels (0-100%)
         for pct in (0, 25, 50, 75, 100):
             y = pad_t + ch - (pct / 100.0) * ch
-            canvas.create_line(pad_l, y, w - pad_r, y, fill="#333333", dash=(2, 4))
+            canvas.create_line(pad_l, y, w - pad_r, y, fill=theme.BORDER, dash=(2, 4))
             canvas.create_text(pad_l - 4, y, text=f"{pct}%", anchor="e",
-                               fill="#666666", font=("Segoe UI", 7))
+                               fill=theme.TEXT_FAINT, font=("Segoe UI", 7))
 
         # Time labels
         for i in range(5):
@@ -1451,7 +1478,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
             x = pad_l + frac * cw
             label = datetime.fromtimestamp(t).strftime("%H:%M:%S")
             canvas.create_text(x, h - 4, text=label, anchor="s",
-                               fill="#666666", font=("Segoe UI", 7))
+                               fill=theme.TEXT_FAINT, font=("Segoe UI", 7))
 
         # Draw series
         series = [
@@ -1493,9 +1520,9 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         for info in sizes:
             row = ctk.CTkFrame(self.temp_frame, fg_color="transparent")
             row.pack(fill="x", pady=1)
-            ctk.CTkLabel(row, text=info["name"], font=("Segoe UI", 10),
+            ctk.CTkLabel(row, text=info["name"], font=("Segoe UI", 12),
                          text_color=C_WHITE, width=200).pack(side="left")
-            ctk.CTkLabel(row, text=fmt_size(info["size"]), font=("Segoe UI", 10, "bold"),
+            ctk.CTkLabel(row, text=fmt_size(info["size"]), font=("Segoe UI", 12, "bold"),
                          text_color=C_YELLOW if info["size"] > 500 * 1024 * 1024 else C_GRAY).pack(side="left", padx=10)
             btn = ctk.CTkButton(row, text="Open", width=50,
                 command=lambda p=info["path"]: subprocess.Popen(["explorer", p], creationflags=_CNW))
@@ -1541,8 +1568,7 @@ def run_tool():
 
 
 if __name__ == "__main__":
-    ctk.set_appearance_mode("dark")
-    ctk.set_default_color_theme("blue")
+    theme.apply_app_theme()
     root = ctk.CTk()
     app = App(root)
     root.protocol("WM_DELETE_WINDOW", app.force_stop)

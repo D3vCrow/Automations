@@ -1,13 +1,49 @@
 """Thread-safe collection wrappers for shared mutable state.
 
 These wrappers are used by any tool that shares mutable lists or dicts
-between a worker thread and the Tkinter main loop.
+between a worker thread and the Tkinter main loop. :func:`safe_after`
+covers the other half of that hand-off: scheduling a callback back onto
+the main loop without exploding when the window is already gone.
 """
 
 import collections
 import threading
+import tkinter as tk
 from types import MappingProxyType
-from typing import Any, Iterable, Iterator, Optional, Tuple
+from typing import Any, Callable, Iterable, Iterator, Optional, Tuple
+
+
+def safe_after(
+    widget: Any,
+    delay_ms: int,
+    callback: Callable[..., Any],
+) -> Optional[str]:
+    """Schedule *callback* on *widget*'s Tk main loop, tolerating a dead widget.
+
+    Background threads hand results back to the UI with ``widget.after(0, cb)``.
+    If the user closes the window while that thread is still running, the
+    ``after`` call itself raises — ``RuntimeError: main thread is not in main
+    loop`` from ``tkinter._register`` once the main loop has exited, or
+    ``tk.TclError`` if the interpreter is torn down — and the traceback prints
+    to the console from the worker thread, where no handler can catch it.
+
+    This helper turns that into a silent no-op. Only the *scheduling* is
+    guarded; once queued, Tk drops pending callbacks on destroy by itself.
+
+    Args:
+        widget: Any Tk widget (or ``None``) exposing ``.after``.
+        delay_ms: Delay in milliseconds. Use ``0`` to run as soon as the main
+            loop is idle.
+        callback: Zero-argument callable invoked on the main thread.
+
+    Returns:
+        The Tk ``after`` id when scheduling succeeded, else ``None``.
+    """
+    try:
+        return widget.after(delay_ms, callback)
+    except (tk.TclError, RuntimeError, AttributeError):
+        # Widget destroyed, main loop gone, or widget never built.
+        return None
 
 
 class BoundedDeque:

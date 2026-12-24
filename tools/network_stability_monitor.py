@@ -28,7 +28,8 @@ from datetime import datetime
 from typing import Dict, List, Optional, Tuple, Any
 
 from tools._common.config import get_bool, get_config
-from tools._common.threadsafe import BoundedDeque
+from tools._common.logging import get_logger
+from tools._common.threadsafe import BoundedDeque, safe_after
 from tools._common.atomic_io import atomic_write_json, read_json, sweep_stale_tmp
 from tools._common.verdict import (
     Verdict,
@@ -38,6 +39,8 @@ from tools._common.verdict import (
     enforce_confidence_floor,
 )
 from tools._common import ui_theme
+from tools._common.tree_sync import sync_rows
+from tools._common.tk_vars import read_int
 
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
@@ -73,6 +76,9 @@ except ImportError:
     AnomalyFlags = None
 
 TOOL_NAME = "Network Stability Monitor Pro"
+TOOL_DESCRIPTION = "Checks your internet every few seconds and records every drop."
+
+log = get_logger("network_stability_monitor")
 
 # =========================
 # Auto Export Configuration
@@ -186,6 +192,15 @@ def ping_once(target: str, timeout_ms: int = 800) -> Tuple[bool, Optional[float]
     success = ("TTL=" in raw) or ("Reply from" in raw and "Destination host unreachable" not in raw)
     return success, rtt, raw
 
+def _has_dns_answer(raw: str) -> bool:
+    """Tell whether nslookup got an address back.
+
+    It prints the DNS server's own address first, also when that server is
+    dead. The answer comes after the ``Name:`` line.
+    """
+    _, found, answer = raw.partition("Name:")
+    return bool(found) and bool(re.search(r"\d+\.\d+\.\d+\.\d+|[0-9a-f]*:[0-9a-f:]+", answer, re.IGNORECASE))
+
 def nslookup(domain: str, server: Optional[str], timeout_s: int = 4) -> Tuple[str, str]:
     """
     Returns (dns_state, raw)
@@ -198,7 +213,7 @@ def nslookup(domain: str, server: Optional[str], timeout_s: int = 4) -> Tuple[st
     raw = out + ("\n" + err if err else "")
     low = raw.lower()
 
-    has_ip = len(parse_ipv4(raw)) > 0
+    has_ip = _has_dns_answer(raw)
     has_timeout = "timed out" in low
     has_nxdomain = ("non-existent" in low) or ("can't find" in low)
 
@@ -692,7 +707,56 @@ def verdict_from_sample(sample: "Sample", *, capability_note: str = "") -> Verdi
     )
 
 
-# =========================
+# Numbers the user can set: name -> (label, lowest, highest).
+SETTING_LIMITS: Dict[str, Tuple[str, int, int]] = {
+    "interval_ms": ("Check every", 1500, 30000),
+    "ping_timeout_ms": ("Ping timeout", 300, 5000),
+    "thresh_elevated": ("Slow from", 20, 1000),
+    "thresh_high": ("Very slow from", 50, 2000),
+    "auto_export_hour": ("Export hour", 0, 23),
+    "auto_export_minute": ("Export minute", 0, 59),
+}
+SETTING_TEXTS: Tuple[str, ...] = ("target1", "target2", "dns_domain", "export_folder")
+
+
+def check_settings(typed: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
+    """Check settings that were typed in or read from disk.
+
+    Args:
+        typed: Setting name -> value, numbers may still be text. Unknown names
+            are ignored.
+
+    Returns:
+        The values that are fine, and the first problem in words ("" for none).
+    """
+    good: Dict[str, Any] = {}
+    problems: List[str] = []
+    for name, (label, low, high) in SETTING_LIMITS.items():
+        if name not in typed:
+            continue
+        try:
+            value = int(str(typed[name]).strip())
+        except ValueError:
+            problems.append(f'"{label}" must be a whole number.')
+            continue
+        if low <= value <= high:
+            good[name] = value
+        else:
+            problems.append(f'"{label}" must be from {low} to {high}.')
+    if good.get("thresh_elevated", 0) >= good.get("thresh_high", 10**9):
+        problems.append('"Very slow from" must be higher than "Slow from".')
+        del good["thresh_elevated"], good["thresh_high"]
+    for name in SETTING_TEXTS:
+        if name in typed:
+            value = str(typed[name]).strip()
+            if value:
+                good[name] = value
+            else:
+                problems.append("A target, address or folder is empty.")
+    if "auto_export_enabled" in typed:
+        good["auto_export_enabled"] = bool(typed["auto_export_enabled"])
+    return good, problems[0] if problems else ""
+
 
 class NetworkStabilityEngine:
     def __init__(self, state_path: str):
@@ -735,7 +799,7 @@ class NetworkStabilityEngine:
         self._bssid_change_warned: bool = False
 
         # incident tracking
-        self._next_incident_id = 1
+        self._unsaved_id = 0  # counts down: incidents the database refused get -1, -2, ...
         self.active_incidents: Dict[Tuple[str, str], int] = {}  # (category, reason) -> incident_id
         self.last_export_timestamp: Optional[datetime] = None
         self.last_export_minute_key: Optional[str] = None
@@ -756,6 +820,7 @@ class NetworkStabilityEngine:
         else:
             self.intelligence = None
 
+        self.settings: Dict[str, Any] = {}  # as last saved from the settings window
         self._init_db()
         self._load_state()
         # Clear temp files left by an atomic write that crashed mid-rename.
@@ -767,12 +832,15 @@ class NetworkStabilityEngine:
             return
         self.baseline_gateway = data.get("baseline_gateway", "") or ""
         self.baseline_dns = data.get("baseline_dns", []) or []
+        saved = data.get("settings")
+        self.settings = saved if isinstance(saved, dict) else {}
 
     def save_state(self):
         try:
             data = {
                 "baseline_gateway": self.baseline_gateway,
                 "baseline_dns": self.baseline_dns,
+                "settings": self.settings,
                 "saved_at": now_ts(),
             }
             atomic_write_json(self.state_path, data)
@@ -808,15 +876,15 @@ class NetworkStabilityEngine:
         return sqlite3.connect(self._db_path)
 
     def _db_insert_incident(self, inc: 'Incident'):
-        """INSERT a newly created incident into the database."""
+        """INSERT a new incident; the database gives it its number (``inc.id``)."""
         try:
             con = self._db_conn()
-            con.execute(
-                "INSERT INTO incidents (id, start_time, end_time, duration, severity, "
+            cur = con.execute(
+                "INSERT INTO incidents (start_time, end_time, duration, severity, "
                 "category, start_status, end_status, cause, details, cause_timeline) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
-                    inc.id, inc.start_time, inc.end_time, inc.duration,
+                    inc.start_time, inc.end_time, inc.duration,
                     inc.severity, inc.category, inc.start_status, inc.end_status,
                     inc.cause,
                     json.dumps(inc.details, ensure_ascii=False),
@@ -825,11 +893,18 @@ class NetworkStabilityEngine:
             )
             con.commit()
             con.close()
-        except (sqlite3.Error, OSError):
-            pass
+            inc.id = cur.lastrowid
+        except (sqlite3.Error, OSError) as exc:
+            log.error("incident from %s not saved: %s", inc.start_time, exc)
+            if inc.id >= 0:
+                self._unsaved_id -= 1
+                inc.id = self._unsaved_id
 
     def _db_update_incident(self, inc: 'Incident'):
         """UPDATE an existing incident (severity escalation or closure)."""
+        if inc.id < 0:
+            self._db_insert_incident(inc)  # the first try failed
+            return
         try:
             con = self._db_conn()
             con.execute(
@@ -844,8 +919,8 @@ class NetworkStabilityEngine:
             )
             con.commit()
             con.close()
-        except (sqlite3.Error, OSError):
-            pass
+        except (sqlite3.Error, OSError) as exc:
+            log.error("incident %d not updated: %s", inc.id, exc)
 
     def _db_load_incidents(self, limit: int = 500,
                            severity_filter: str = "ALL",
@@ -877,6 +952,19 @@ class NetworkStabilityEngine:
     def add_sample(self, s: Sample):
         # BoundedDeque enforces maxlen=3000 automatically.
         self.samples.append(s)
+
+    def start_baseline(self, gateway: str, dns_servers: List[str], local_ip: str) -> None:
+        """Use the saved "known good" router and DNS, or save today's the first time.
+
+        Saving anew on every start would hide a change made while the app was
+        closed. "Set Baseline" in the settings accepts a wanted change.
+        """
+        if self.baseline_gateway or self.baseline_dns:
+            if self.intelligence:
+                self.intelligence.update_baseline(
+                    self.baseline_gateway, self.baseline_dns, local_ip)
+        elif gateway or dns_servers:
+            self.set_baseline(gateway, dns_servers, local_ip)
 
     def set_baseline(self, gateway: str, dns_servers: List[str], local_ip: str = ""):
         self.baseline_gateway = gateway
@@ -1117,7 +1205,7 @@ class NetworkStabilityEngine:
             # Create new incident if this (category, reason) combination doesn't exist
             if key not in self.active_incidents:
                 inc = Incident(
-                    id=self._next_incident_id,
+                    id=0,
                     start_time=now_ts(),
                     end_time="",
                     duration="",
@@ -1138,10 +1226,9 @@ class NetworkStabilityEngine:
                         "reason": reason
                     }]
                 )
-                self.active_incidents[key] = inc.id
-                self._next_incident_id += 1
-                self.incidents.append(inc)
                 self._db_insert_incident(inc)
+                self.active_incidents[key] = inc.id
+                self.incidents.append(inc)
             else:
                 # Update existing incident with same category/reason
                 incident_id = self.active_incidents[key]
@@ -1163,6 +1250,7 @@ class NetworkStabilityEngine:
                                 "reason": reason
                             })
                     self._db_update_incident(inc)
+                    self.active_incidents[key] = inc.id
 
         # End incidents on recovery to OK - close ALL active incidents
         if status == "OK":
@@ -1474,6 +1562,11 @@ class App(AppBase):
 
         self.running = True
         self.work_q: "queue.Queue[str]" = queue.Queue()
+        self._sampling = False  # a check is waiting or running
+        # DNS servers change rarely; ask Windows every 15 s, not on every check.
+        self._dns_cache: Tuple[float, List[str]] = (0.0, [])
+        # Event table row id -> the event that row shows.
+        self._event_rows: Dict[str, Any] = {}
 
         self.interval_ms = tk.IntVar(value=3000)
         self.ping_timeout_ms = tk.IntVar(value=1500)
@@ -1493,18 +1586,17 @@ class App(AppBase):
         self.thresh_elevated = tk.IntVar(value=200)
         self.thresh_high = tk.IntVar(value=400)
 
-        gw = get_default_gateway() or ""
-        ip, ifname = get_default_route_interface_ip()
-        dns = get_dns_servers()
-
-        self.gateway = tk.StringVar(value=gw)
-        self.localip = tk.StringVar(value=ip)
-        self.iface = tk.StringVar(value=ifname)
-        self.dns_text = tk.StringVar(value=", ".join(dns) if dns else "")
+        # Filled in by _await_network; asking Windows takes a second or more.
+        self.gateway = tk.StringVar(value="")
+        self.localip = tk.StringVar(value="")
+        self.iface = tk.StringVar(value="")
+        self.dns_text = tk.StringVar(value="")
+        self._network_facts: Optional[Tuple[str, str, str, List[str]]] = None
 
         self.target1 = tk.StringVar(value="8.8.8.8")
         self.target2 = tk.StringVar(value="1.1.1.1")
         self.dns_domain = tk.StringVar(value="google.com")
+        self._use_settings(check_settings(self.engine.settings)[0])
 
         self._last_sample: Optional[Sample] = None
         self._last_diag: Dict[str, str] = {}
@@ -1514,14 +1606,38 @@ class App(AppBase):
         self.filter_category = tk.StringVar(value="ALL")
         self.filter_severity = tk.StringVar(value="ALL")
 
-        # Set initial baseline if we have network info
-        if gw or dns:
-            self.engine.set_baseline(gw, dns, ip)
-        
+        self._build_ui()
+
+        threading.Thread(target=self._worker_loop, daemon=True).start()
+        # Monitoring starts as soon as the network lookup is back
+        threading.Thread(target=self._detect_network, daemon=True).start()
+        self.after(50, self._await_network)
+        # Wi-Fi analyzer auto-refresh
+        self.after(20000, self._wifi_auto_refresh)
+
+    def _detect_network(self):
+        """Look up gateway, local IP, interface and DNS (background thread)."""
+        gw = get_default_gateway() or ""
+        ip, ifname = get_default_route_interface_ip()
+        self._network_facts = (gw, ip, ifname, get_dns_servers())
+
+    def _await_network(self):
+        """Show the network facts once they are known, then start monitoring."""
+        if self._network_facts is None:
+            self.after(50, self._await_network)
+            return
+        gw, ip, ifname, dns = self._network_facts
+        for var, value in ((self.gateway, gw), (self.localip, ip),
+                           (self.iface, ifname), (self.dns_text, ", ".join(dns))):
+            if not var.get().strip():  # keep anything typed in the meantime
+                var.set(value)
+
+        self.engine.start_baseline(gw, dns, ip)
+
         # Log startup event
         self.engine.log_event(
-            "INFO", 
-            "CONFIG", 
+            "INFO",
+            "CONFIG",
             "Network Monitor Started",
             {
                 "gateway": gw,
@@ -1529,17 +1645,10 @@ class App(AppBase):
                 "interface": ifname,
                 "dns_servers": dns,
                 "has_intelligence": self.engine.intelligence is not None,
-                "monitoring_interval_ms": 2000
+                "monitoring_interval_ms": read_int(self.interval_ms, 3000)
             }
         )
-
-        self._build_ui()
-
-        threading.Thread(target=self._worker_loop, daemon=True).start()
-        # Start monitoring immediately
-        self.after(100, self.tick)
-        # Wi-Fi analyzer auto-refresh
-        self.after(20000, self._wifi_auto_refresh)
+        self.tick()
 
     def _build_ui(self):
         # --- Top bar: single compact row with essential info ---
@@ -1550,11 +1659,11 @@ class App(AppBase):
         info = ctk.CTkFrame(top, fg_color="transparent")
         info.pack(side="left", fill="x", expand=True)
         for lbl, var in [("IP", self.localip), ("GW", self.gateway), ("DNS", self.dns_text)]:
-            ctk.CTkLabel(info, text=lbl, font=("Segoe UI", 9), text_color="#888").pack(side="left", padx=(6,1))
-            ctk.CTkEntry(info, textvariable=var, width=100, height=24, font=("Segoe UI", 9)).pack(side="left", padx=(0,4))
-        ctk.CTkLabel(info, text="Targets", font=("Segoe UI", 9), text_color="#888").pack(side="left", padx=(6,1))
-        ctk.CTkEntry(info, textvariable=self.target1, width=70, height=24, font=("Segoe UI", 9)).pack(side="left", padx=(0,2))
-        ctk.CTkEntry(info, textvariable=self.target2, width=70, height=24, font=("Segoe UI", 9)).pack(side="left", padx=(0,4))
+            ctk.CTkLabel(info, text=lbl, font=("Segoe UI", 11), text_color=ui_theme.TEXT_FAINT).pack(side="left", padx=(6,1))
+            ctk.CTkEntry(info, textvariable=var, width=100, height=24, font=("Segoe UI", 11)).pack(side="left", padx=(0,4))
+        ctk.CTkLabel(info, text="Targets", font=("Segoe UI", 11), text_color=ui_theme.TEXT_FAINT).pack(side="left", padx=(6,1))
+        ctk.CTkEntry(info, textvariable=self.target1, width=70, height=24, font=("Segoe UI", 11)).pack(side="left", padx=(0,2))
+        ctk.CTkEntry(info, textvariable=self.target2, width=70, height=24, font=("Segoe UI", 11)).pack(side="left", padx=(0,4))
 
         # Right side: buttons always visible
         btn_frame = ctk.CTkFrame(top, fg_color="transparent")
@@ -1566,7 +1675,8 @@ class App(AppBase):
         # --- Plain-language verdict banner (the single top-line answer) ---
         self._build_verdict_banner()
 
-        nb = ctk.CTkTabview(self)
+        # Fill a table the moment its tab opens instead of at the next timer tick.
+        nb = self.nb = ctk.CTkTabview(self, command=self._refresh_open_table)
         nb.pack(fill="both", expand=True, padx=10, pady=(0, 10))
 
         self.tab_overview = nb.add("Overview")
@@ -1612,13 +1722,13 @@ class App(AppBase):
         self.verdict_headline_label.pack(side="left", padx=(12, 8))
 
         self.verdict_action_label = ctk.CTkLabel(
-            banner, text="", font=("Segoe UI", 11),
+            banner, text="", font=("Segoe UI", 12),
             anchor="w", justify="left", wraplength=1180)
         self.verdict_action_label.pack(fill="x", padx=12, pady=(0, 8))
 
         # Detail row is packed only while toggled open.
         self.verdict_detail_label = ctk.CTkLabel(
-            banner, text="", font=("Segoe UI", 10),
+            banner, text="", font=("Segoe UI", 12),
             anchor="w", justify="left", wraplength=1180)
 
     def _toggle_verdict_detail(self):
@@ -1667,7 +1777,7 @@ class App(AppBase):
                                          font=("Segoe UI", 14, "bold"))
         self.status_label.pack(side="left")
 
-        self.reason_label = ctk.CTkLabel(row, text="", font=("Segoe UI", 11))
+        self.reason_label = ctk.CTkLabel(row, text="", font=("Segoe UI", 12))
         self.reason_label.pack(side="left", padx=15)
 
         # --- Dashboard cards (6 metric cards, spacious 3x2 grid) ---
@@ -1701,11 +1811,11 @@ class App(AppBase):
             ctk.CTkLabel(names, text=title, anchor="w", text_color=ui_theme.TEXT,
                          font=(ui_theme.FONT_FAMILY, 13, "bold")).pack(anchor="w")
             ctk.CTkLabel(names, text=sub, anchor="w", text_color=ui_theme.TEXT_FAINT,
-                         font=(ui_theme.FONT_FAMILY, 9)).pack(anchor="w")
+                         font=(ui_theme.FONT_FAMILY, 11)).pack(anchor="w")
             pill = ctk.CTkLabel(top, text="", width=96, corner_radius=8,
                                 fg_color=ui_theme.SURFACE_ALT,
                                 text_color=ui_theme.TEXT_FAINT,
-                                font=(ui_theme.FONT_FAMILY, 10, "bold"))
+                                font=(ui_theme.FONT_FAMILY, 12, "bold"))
             pill.pack(side="right", anchor="e")
             self.dash_pills[key] = pill
 
@@ -1719,10 +1829,10 @@ class App(AppBase):
         chart_frame = ctk.CTkFrame(scroll)
         chart_frame.pack(fill="x", padx=5, pady=(2, 4))
         ctk.CTkLabel(chart_frame, text="Live — Last 5 Minutes",
-                     font=("Segoe UI", 10, "bold"), text_color="#888888").pack(
+                     font=("Segoe UI", 12, "bold"), text_color=ui_theme.TEXT_FAINT).pack(
                          anchor="w", padx=10, pady=(4, 0))
 
-        self.live_chart_canvas = tk.Canvas(chart_frame, height=180, bg="#1a1a1a",
+        self.live_chart_canvas = tk.Canvas(chart_frame, height=180, bg=ui_theme.INSET,
                                            highlightthickness=0)
         self.live_chart_canvas.pack(fill="x", padx=8, pady=(2, 6))
         self._live_chart_width = 0
@@ -1754,17 +1864,17 @@ class App(AppBase):
         ]
 
         for r, (label, key) in enumerate(left_fields):
-            ctk.CTkLabel(grid, text=label, font=(ui_theme.FONT_FAMILY, 10),
+            ctk.CTkLabel(grid, text=label, font=(ui_theme.FONT_FAMILY, 12),
                          text_color=ui_theme.TEXT_MUTED).grid(row=r, column=0, sticky="w", padx=(0, 6), pady=1)
-            v = ctk.CTkLabel(grid, text="—", font=(ui_theme.FONT_FAMILY, 10),
+            v = ctk.CTkLabel(grid, text="—", font=(ui_theme.FONT_FAMILY, 12),
                              text_color=ui_theme.TEXT)
             v.grid(row=r, column=1, sticky="w", padx=(0, 20), pady=1)
             self.kv[key] = v
 
         for r, (label, key) in enumerate(right_fields):
-            ctk.CTkLabel(grid, text=label, font=(ui_theme.FONT_FAMILY, 10),
+            ctk.CTkLabel(grid, text=label, font=(ui_theme.FONT_FAMILY, 12),
                          text_color=ui_theme.TEXT_MUTED).grid(row=r, column=2, sticky="w", padx=(0, 6), pady=1)
-            v = ctk.CTkLabel(grid, text="—", font=(ui_theme.FONT_FAMILY, 10),
+            v = ctk.CTkLabel(grid, text="—", font=(ui_theme.FONT_FAMILY, 12),
                              text_color=ui_theme.TEXT)
             v.grid(row=r, column=3, sticky="w", pady=1)
             self.kv[key] = v
@@ -1773,38 +1883,17 @@ class App(AppBase):
         for key in ["signal", "gw_ping", "inet1", "inet2", "dns"]:
             self.kv[key] = ctk.CTkLabel(grid, text="")  # hidden, not gridded
 
-    def _build_category_bar(self, parent, on_change):
-        bar = ctk.CTkFrame(parent)
+    def _build_filter_bar(self, parent, on_change):
+        """One row to filter a table by category and severity."""
+        bar = ctk.CTkFrame(parent, fg_color="transparent")
         bar.pack(fill="x", padx=10, pady=(10, 0))
-
-        ctk.CTkLabel(bar, text="Filter:").pack(side="left", padx=(0, 8))
-
-        # categories you use
-        cats = ["ALL", "LINK", "GATEWAY", "ISP", "DNS", "DEGRADED", "CONFIG", "SECURITY"]
-
-        def set_cat(c):
-            self.filter_category.set(c)
-            on_change()
-
-        for c in cats:
-            ctk.CTkButton(bar, text=c, width=70, command=lambda cc=c: set_cat(cc)).pack(side="left", padx=2)
-
-        ctk.CTkLabel(bar, text="(Click a category to filter)").pack(side="left", padx=10)
-
-    def _build_severity_bar(self, parent, on_change):
-        bar = ctk.CTkFrame(parent)
-        bar.pack(fill="x", padx=10, pady=(4, 0))
-
-        ctk.CTkLabel(bar, text="Severity:").pack(side="left", padx=(0, 8))
-
-        sevs = ["ALL", "WARN", "HIGH"]
-
-        def set_sev(s):
-            self.filter_severity.set(s)
-            on_change()
-
-        for s in sevs:
-            ctk.CTkButton(bar, text=s, width=60, command=lambda ss=s: set_sev(ss)).pack(side="left", padx=2)
+        for label, values, var in (
+                ("Show", ["ALL", "LINK", "GATEWAY", "ISP", "DNS", "DEGRADED", "CONFIG", "SECURITY"],
+                 self.filter_category),
+                ("Severity", ["ALL", "WARN", "HIGH"], self.filter_severity)):
+            ctk.CTkLabel(bar, text=label, text_color=ui_theme.TEXT_MUTED).pack(side="left", padx=(0, 8))
+            ctk.CTkSegmentedButton(bar, values=values, variable=var,
+                                   command=lambda _value: on_change()).pack(side="left", padx=(0, 20))
 
     def _sort_tree(self, tree, col, reverse):
         """Sort a Treeview by column on heading click."""
@@ -1820,18 +1909,12 @@ class App(AppBase):
     def _build_incidents(self):
         f = self.tab_incidents
 
-        self._build_category_bar(f, self.refresh_incidents)
-        self._build_severity_bar(f, self.refresh_incidents)
+        self._build_filter_bar(f, self.refresh_incidents)
 
         # ttk Treeviews render white on Windows unless the theme is switched to
         # "clam" first (the native vista theme ignores background config). The
-        # shared helper does that switch; we then keep the Segoe UI heading font
-        # and the selection colours. This styles every Treeview in the app.
-        style = ui_theme.apply_dark_treeview_style(self)
-        style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"))
-        style.map("Treeview",
-                  background=[('selected', '#1f538d')],
-                  foreground=[('selected', 'white')])
+        # shared helper does that switch. This styles every Treeview in the app.
+        ui_theme.apply_dark_treeview_style(self)
 
         # Create main container for side-by-side layout
         main_container = ctk.CTkFrame(f)
@@ -1842,7 +1925,7 @@ class App(AppBase):
         left_frame.pack(side="left", fill="both", expand=True, padx=(0, 5))
 
         cols = ("start", "end", "duration", "severity", "category", "cause")
-        tree_frame = tk.Frame(left_frame, bg="#2b2b2b")
+        tree_frame = tk.Frame(left_frame, bg=ui_theme.SURFACE)
         tree_frame.pack(fill="both", expand=True, padx=5, pady=5)
         self.inc_tree = ttk.Treeview(tree_frame, columns=cols, show="headings", height=20)
         inc_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.inc_tree.yview)
@@ -1872,11 +1955,11 @@ class App(AppBase):
         self.inc_tree.bind("<<TreeviewSelect>>", lambda _e: self.show_incident_details())
 
         # Configure row tags for coloring
-        self.inc_tree.tag_configure("high", foreground="#ff4444")
-        self.inc_tree.tag_configure("warn", foreground="#ff8800")
-        self.inc_tree.tag_configure("info", foreground="#aaaaaa")
-        self.inc_tree.tag_configure("security", background="#441111")
-        self.inc_tree.tag_configure("open", background="#333333")
+        self.inc_tree.tag_configure("high", foreground=ui_theme.BAD)
+        self.inc_tree.tag_configure("warn", foreground=ui_theme.WARN)
+        self.inc_tree.tag_configure("info", foreground=ui_theme.TEXT_MUTED)
+        self.inc_tree.tag_configure("security", background=ui_theme.BAD_TINT)
+        self.inc_tree.tag_configure("open", background=ui_theme.CONTROL)
 
         # Right side - Incident details + graph
         right_frame = ctk.CTkFrame(main_container)
@@ -1885,7 +1968,7 @@ class App(AppBase):
         ctk.CTkLabel(right_frame, text="Incident Details", font=("Segoe UI", 12, "bold")).pack(pady=(5, 2))
 
         # Incident graph canvas
-        self.inc_graph_canvas = tk.Canvas(right_frame, height=140, bg="#1a1a1a",
+        self.inc_graph_canvas = tk.Canvas(right_frame, height=140, bg=ui_theme.INSET,
                                           highlightthickness=0)
         self.inc_graph_canvas.pack(fill="x", padx=5, pady=(2, 4))
 
@@ -1893,7 +1976,7 @@ class App(AppBase):
             right_frame, height=10, wrap="word",
             fg_color=ui_theme.SURFACE, text_color=ui_theme.TEXT,
             border_color=ui_theme.BORDER, border_width=1, corner_radius=10,
-            font=(ui_theme.FONT_FAMILY, 11),
+            font=(ui_theme.FONT_FAMILY, 12),
             scrollbar_button_color=ui_theme.TEXT_FAINT,
             scrollbar_button_hover_color=ui_theme.TEXT_MUTED)
         self.inc_details.pack(fill="both", expand=True, padx=5, pady=(0, 5))
@@ -1907,8 +1990,7 @@ class App(AppBase):
     def _build_events(self):
         f = self.tab_events
 
-        self._build_category_bar(f, self.refresh_events)
-        self._build_severity_bar(f, self.refresh_events)
+        self._build_filter_bar(f, self.refresh_events)
 
         # Create main container for side-by-side layout (like Incidents)
         main_container = ctk.CTkFrame(f)
@@ -1919,7 +2001,7 @@ class App(AppBase):
         left_frame.pack(side="left", fill="both", expand=True, padx=(0, 5))
 
         cols = ("time", "severity", "category", "title")
-        tree_frame = tk.Frame(left_frame, bg="#2b2b2b")
+        tree_frame = tk.Frame(left_frame, bg=ui_theme.SURFACE)
         tree_frame.pack(fill="both", expand=True, padx=5, pady=5)
         self.event_tree = ttk.Treeview(tree_frame, columns=cols, show="headings", height=20)
         evt_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.event_tree.yview)
@@ -1945,10 +2027,10 @@ class App(AppBase):
         self.event_tree.bind("<<TreeviewSelect>>", lambda _e: self.show_event_details())
 
         # Configure row tags for coloring
-        self.event_tree.tag_configure("high", foreground="#ff4444")
-        self.event_tree.tag_configure("warn", foreground="#ff8800")
-        self.event_tree.tag_configure("info", foreground="#aaaaaa")
-        self.event_tree.tag_configure("security", background="#441111")
+        self.event_tree.tag_configure("high", foreground=ui_theme.BAD)
+        self.event_tree.tag_configure("warn", foreground=ui_theme.WARN)
+        self.event_tree.tag_configure("info", foreground=ui_theme.TEXT_MUTED)
+        self.event_tree.tag_configure("security", background=ui_theme.BAD_TINT)
         
         # Right side - Event details with more space
         right_frame = ctk.CTkFrame(main_container)
@@ -1959,7 +2041,7 @@ class App(AppBase):
             right_frame, height=15, wrap="word",
             fg_color=ui_theme.SURFACE, text_color=ui_theme.TEXT,
             border_color=ui_theme.BORDER, border_width=1, corner_radius=10,
-            font=(ui_theme.FONT_FAMILY, 11),
+            font=(ui_theme.FONT_FAMILY, 12),
             scrollbar_button_color=ui_theme.TEXT_FAINT,
             scrollbar_button_hover_color=ui_theme.TEXT_MUTED)
         self.event_details.pack(fill="both", expand=True, padx=5, pady=5)
@@ -1986,8 +2068,8 @@ class App(AppBase):
         self.diag_wifi_labels: Dict[str, ctk.CTkLabel] = {}
         wifi_fields = ["state", "ssid", "bssid", "signal", "channel", "radio"]
         for idx, key in enumerate(wifi_fields):
-            ctk.CTkLabel(self.diag_wifi_grid, text=key.upper(), font=("Segoe UI", 10, "bold")).grid(row=0, column=idx, padx=6, pady=2, sticky="w")
-            lbl = ctk.CTkLabel(self.diag_wifi_grid, text="--", font=("Segoe UI", 10))
+            ctk.CTkLabel(self.diag_wifi_grid, text=key.upper(), font=("Segoe UI", 12, "bold")).grid(row=0, column=idx, padx=6, pady=2, sticky="w")
+            lbl = ctk.CTkLabel(self.diag_wifi_grid, text="--", font=("Segoe UI", 12))
             lbl.grid(row=1, column=idx, padx=6, pady=2, sticky="w")
             self.diag_wifi_labels[key] = lbl
 
@@ -2000,8 +2082,8 @@ class App(AppBase):
         self.diag_ping_labels: Dict[str, ctk.CTkLabel] = {}
         ping_cols = ["Gateway", "Target 1", "Target 2"]
         for idx, name in enumerate(ping_cols):
-            ctk.CTkLabel(self.diag_ping_grid, text=name, font=("Segoe UI", 10, "bold")).grid(row=0, column=idx, padx=14, pady=2, sticky="w")
-            lbl = ctk.CTkLabel(self.diag_ping_grid, text="--", font=("Segoe UI", 10))
+            ctk.CTkLabel(self.diag_ping_grid, text=name, font=("Segoe UI", 12, "bold")).grid(row=0, column=idx, padx=14, pady=2, sticky="w")
+            lbl = ctk.CTkLabel(self.diag_ping_grid, text="--", font=("Segoe UI", 12))
             lbl.grid(row=1, column=idx, padx=14, pady=2, sticky="w")
             self.diag_ping_labels[name] = lbl
 
@@ -2014,18 +2096,18 @@ class App(AppBase):
         self.diag_roll_bars: Dict[str, Tuple[tk.Canvas, ctk.CTkLabel]] = {}
         roll_items = [("GW Loss", "gw"), ("Inet1 Loss", "inet1"), ("Inet2 Loss", "inet2")]
         for idx, (label, key) in enumerate(roll_items):
-            ctk.CTkLabel(self.diag_roll_grid, text=label, font=("Segoe UI", 10, "bold")).grid(row=idx, column=0, padx=6, pady=2, sticky="w")
-            canvas = tk.Canvas(self.diag_roll_grid, width=160, height=16, bg="#2b2b2b", highlightthickness=0)
+            ctk.CTkLabel(self.diag_roll_grid, text=label, font=("Segoe UI", 12, "bold")).grid(row=idx, column=0, padx=6, pady=2, sticky="w")
+            canvas = tk.Canvas(self.diag_roll_grid, width=160, height=16, bg=ui_theme.SURFACE, highlightthickness=0)
             canvas.grid(row=idx, column=1, padx=6, pady=2)
-            val_lbl = ctk.CTkLabel(self.diag_roll_grid, text="0%", font=("Segoe UI", 10))
+            val_lbl = ctk.CTkLabel(self.diag_roll_grid, text="0%", font=("Segoe UI", 12))
             val_lbl.grid(row=idx, column=2, padx=6, pady=2, sticky="w")
             self.diag_roll_bars[key] = (canvas, val_lbl)
         # Max RTT labels
         self.diag_rtt_labels: Dict[str, ctk.CTkLabel] = {}
         rtt_items = [("GW max RTT", "gw_rtt"), ("Inet1 max RTT", "inet1_rtt"), ("Inet2 max RTT", "inet2_rtt")]
         for idx, (label, key) in enumerate(rtt_items):
-            ctk.CTkLabel(self.diag_roll_grid, text=label, font=("Segoe UI", 10, "bold")).grid(row=idx, column=3, padx=12, pady=2, sticky="w")
-            lbl = ctk.CTkLabel(self.diag_roll_grid, text="--", font=("Segoe UI", 10))
+            ctk.CTkLabel(self.diag_roll_grid, text=label, font=("Segoe UI", 12, "bold")).grid(row=idx, column=3, padx=12, pady=2, sticky="w")
+            lbl = ctk.CTkLabel(self.diag_roll_grid, text="--", font=("Segoe UI", 12))
             lbl.grid(row=idx, column=4, padx=6, pady=2, sticky="w")
             self.diag_rtt_labels[key] = lbl
 
@@ -2035,9 +2117,9 @@ class App(AppBase):
         ctk.CTkLabel(dns_panel, text="DNS", font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=10, pady=(6, 2))
         self.diag_dns_frame = ctk.CTkFrame(dns_panel)
         self.diag_dns_frame.pack(fill="x", padx=10, pady=(0, 8))
-        self.diag_dns_status = ctk.CTkLabel(self.diag_dns_frame, text="--", font=("Segoe UI", 10))
+        self.diag_dns_status = ctk.CTkLabel(self.diag_dns_frame, text="--", font=("Segoe UI", 12))
         self.diag_dns_status.pack(anchor="w", padx=6, pady=2)
-        self.diag_dns_summary = ctk.CTkLabel(self.diag_dns_frame, text="", font=("Segoe UI", 9), wraplength=0, justify="left")
+        self.diag_dns_summary = ctk.CTkLabel(self.diag_dns_frame, text="", font=("Segoe UI", 11), wraplength=0, justify="left")
         self.diag_dns_summary.pack(anchor="w", padx=6, pady=2)
 
     # ---------------------
@@ -2054,17 +2136,17 @@ class App(AppBase):
         top.pack(fill="x", pady=(0, 4))
         ctk.CTkLabel(top, text="Wi-Fi Channel Analyzer",
                      font=("Segoe UI", 14, "bold")).pack(side="left")
-        self._wifi_scan_status = ctk.CTkLabel(top, text="", font=("Segoe UI", 9),
-                                               text_color="#888888")
+        self._wifi_scan_status = ctk.CTkLabel(top, text="", font=("Segoe UI", 11),
+                                               text_color=ui_theme.TEXT_FAINT)
         self._wifi_scan_status.pack(side="left", padx=10)
         ctk.CTkButton(top, text="Scan Now", width=80, height=26,
                       command=self._request_wifi_scan).pack(side="right")
 
         # Recommendation banner
-        self._wifi_rec_frame = ctk.CTkFrame(scroll, fg_color="#1a2a1a", corner_radius=8)
+        self._wifi_rec_frame = ctk.CTkFrame(scroll, fg_color=ui_theme.GOOD_TINT, corner_radius=8)
         self._wifi_rec_frame.pack(fill="x", pady=(0, 6))
         self._wifi_rec_lbl = ctk.CTkLabel(self._wifi_rec_frame, text="Click 'Scan Now' to analyze channels",
-            font=("Segoe UI", 12, "bold"), text_color="#888888")
+            font=("Segoe UI", 12, "bold"), text_color=ui_theme.TEXT_FAINT)
         self._wifi_rec_lbl.pack(padx=12, pady=8)
 
         # Channel scores row
@@ -2072,32 +2154,32 @@ class App(AppBase):
         self._wifi_scores_frame.pack(fill="x", pady=(0, 6))
         self._wifi_score_labels: Dict[int, ctk.CTkLabel] = {}
         for ch in [1, 6, 11]:
-            card = ctk.CTkFrame(self._wifi_scores_frame, fg_color="#1e1e1e", corner_radius=8)
+            card = ctk.CTkFrame(self._wifi_scores_frame, fg_color=ui_theme.SURFACE, corner_radius=8)
             card.pack(side="left", fill="x", expand=True, padx=3)
-            ctk.CTkLabel(card, text=f"Channel {ch}", font=("Segoe UI", 9),
-                         text_color="#888888").pack(pady=(6, 0))
+            ctk.CTkLabel(card, text=f"Channel {ch}", font=("Segoe UI", 11),
+                         text_color=ui_theme.TEXT_FAINT).pack(pady=(6, 0))
             lbl = ctk.CTkLabel(card, text="--", font=("Segoe UI", 18, "bold"),
-                               text_color="#888888")
+                               text_color=ui_theme.TEXT_FAINT)
             lbl.pack(pady=(0, 6))
             self._wifi_score_labels[ch] = lbl
 
         # Channel map (canvas)
-        map_frame = ctk.CTkFrame(scroll, fg_color="#1e1e1e", corner_radius=8)
+        map_frame = ctk.CTkFrame(scroll, fg_color=ui_theme.SURFACE, corner_radius=8)
         map_frame.pack(fill="x", pady=(0, 6))
         ctk.CTkLabel(map_frame, text="Channel Map — 2.4 GHz",
-                     font=("Segoe UI", 10, "bold"),
-                     text_color="#888888").pack(anchor="w", padx=10, pady=(6, 0))
-        self._wifi_canvas = tk.Canvas(map_frame, height=220, bg="#1a1a1a", highlightthickness=0)
+                     font=("Segoe UI", 12, "bold"),
+                     text_color=ui_theme.TEXT_FAINT).pack(anchor="w", padx=10, pady=(6, 0))
+        self._wifi_canvas = tk.Canvas(map_frame, height=220, bg=ui_theme.INSET, highlightthickness=0)
         self._wifi_canvas.pack(fill="x", padx=8, pady=(2, 8))
         self._wifi_canvas_width = 700
         self._wifi_canvas.bind("<Configure>", lambda e: setattr(self, '_wifi_canvas_width', e.width))
 
         # Networks table
-        table_frame = ctk.CTkFrame(scroll, fg_color="#1e1e1e", corner_radius=8)
+        table_frame = ctk.CTkFrame(scroll, fg_color=ui_theme.SURFACE, corner_radius=8)
         table_frame.pack(fill="x", pady=(0, 6))
         ctk.CTkLabel(table_frame, text="Visible Networks",
-                     font=("Segoe UI", 10, "bold"),
-                     text_color="#888888").pack(anchor="w", padx=10, pady=(6, 2))
+                     font=("Segoe UI", 12, "bold"),
+                     text_color=ui_theme.TEXT_FAINT).pack(anchor="w", padx=10, pady=(6, 2))
 
         tree_frame = ctk.CTkFrame(table_frame, fg_color="transparent")
         tree_frame.pack(fill="x", padx=8, pady=(0, 8))
@@ -2110,10 +2192,10 @@ class App(AppBase):
         for col, hdr, w in zip(cols, headers, widths):
             self._wifi_tree.heading(col, text=hdr)
             self._wifi_tree.column(col, width=w, stretch=(col == "ssid"))
-        self._wifi_tree.tag_configure("mine", foreground="#00FF88")
-        self._wifi_tree.tag_configure("overlap", foreground="#FFA500")
-        self._wifi_tree.tag_configure("clean", foreground="#cccccc")
-        self._wifi_tree.tag_configure("stale", foreground="#555555")
+        self._wifi_tree.tag_configure("mine", foreground=ui_theme.GOOD)
+        self._wifi_tree.tag_configure("overlap", foreground=ui_theme.WARN)
+        self._wifi_tree.tag_configure("clean", foreground=ui_theme.TEXT)
+        self._wifi_tree.tag_configure("stale", foreground=ui_theme.TEXT_FAINT)
         self._wifi_tree.pack(fill="x")
 
         # Store scan data — accumulate across scans for consistency
@@ -2135,7 +2217,7 @@ class App(AppBase):
                 wifi = netsh_wlan_info()
                 my_ssid = wifi.get("ssid", "")
             rec = recommend_channel(networks, my_ssid)
-            self.after(0, lambda: self._on_wifi_scan(networks, rec, my_ssid))
+            safe_after(self, 0, lambda: self._on_wifi_scan(networks, rec, my_ssid))
         threading.Thread(target=do_scan, daemon=True).start()
 
     def _on_wifi_scan(self, networks: List[Dict], rec: Dict, my_ssid: str):
@@ -2186,25 +2268,25 @@ class App(AppBase):
         reason = rec.get("reason", "")
 
         if current == best and current > 0:
-            self._wifi_rec_frame.configure(fg_color="#112211")
+            self._wifi_rec_frame.configure(fg_color=ui_theme.GOOD_TINT)
             self._wifi_rec_lbl.configure(
                 text=f"✓ You're on Channel {current} — the best available channel!",
-                text_color="#00FF88")
+                text_color=ui_theme.GOOD)
         elif best:
-            self._wifi_rec_frame.configure(fg_color="#2a1a00")
+            self._wifi_rec_frame.configure(fg_color=ui_theme.WARN_TINT)
             self._wifi_rec_lbl.configure(
                 text=f"⚡ Recommendation: Switch to Channel {best}  |  {reason}",
-                text_color="#FFD700")
+                text_color=ui_theme.WARN)
 
         # Update score cards
         for ch, lbl in self._wifi_score_labels.items():
             score = scores.get(ch, 0)
             if score >= 80:
-                color = "#00FF88"
+                color = ui_theme.GOOD
             elif score >= 50:
-                color = "#FFD700"
+                color = ui_theme.WARN
             else:
-                color = "#FF4444"
+                color = ui_theme.BAD
             lbl.configure(text=f"{score:.0f}/100", text_color=color)
             # Highlight best channel
             parent = lbl.master
@@ -2272,16 +2354,16 @@ class App(AppBase):
         # Background grid
         for pct in (0, 25, 50, 75, 100):
             y = pad_t + ch_h - (pct / 100.0) * ch_h
-            canvas.create_line(pad_l, y, w - pad_r, y, fill="#2a2a2a", dash=(2, 4))
+            canvas.create_line(pad_l, y, w - pad_r, y, fill=ui_theme.BORDER, dash=(2, 4))
             canvas.create_text(pad_l - 4, y, text=f"{pct}%", anchor="e",
-                               fill="#555555", font=("Segoe UI", 7))
+                               fill=ui_theme.TEXT_FAINT, font=("Segoe UI", 7))
 
         # Channel labels (1-13)
         num_channels = 13
         ch_width = cw / num_channels
         for ch_num in range(1, num_channels + 1):
             x = pad_l + (ch_num - 0.5) * ch_width
-            color = "#888888" if ch_num in (1, 6, 11) else "#444444"
+            color = ui_theme.TEXT if ch_num in (1, 6, 11) else ui_theme.TEXT_FAINT
             font_weight = "bold" if ch_num in (1, 6, 11) else ""
             canvas.create_text(x, h - 10, text=str(ch_num), fill=color,
                                font=("Segoe UI", 8, font_weight))
@@ -2305,7 +2387,7 @@ class App(AppBase):
                 # Height proportional to signal, but dimmer for overlap
                 bar_h = (sig / 100.0) * ch_h * 0.3
                 y = pad_t + ch_h - bar_h
-                color = "#1a3a1a" if is_mine else "#3a2a1a"
+                color = "#1a3a1a" if is_mine else "#3a2a1a"  # dim: only the spill-over
                 canvas.create_rectangle(x, y, x + bar_w, pad_t + ch_h,
                                        fill=color, outline="")
 
@@ -2343,14 +2425,14 @@ class App(AppBase):
                 label = (ssid[:10] + "…") if len(ssid) > 11 else (ssid or "?")
                 label_y = y - 8 if y > pad_t + 15 else y + 12
                 canvas.create_text(x + bar_w / 2, label_y, text=label,
-                                   fill="#ffffff" if is_mine else "#cccccc",
-                                   font=("Segoe UI", 7),
+                                   fill=ui_theme.TEXT if is_mine else ui_theme.TEXT_MUTED,
+                                   font=("Segoe UI", 8),
                                    anchor="n" if label_y == y - 8 else "s")
 
             # Signal % inside bar
             if bar_h > 20:
                 canvas.create_text(x + bar_w / 2, y + bar_h / 2,
-                                   text=f"{sig}%", fill="#ffffff",
+                                   text=f"{sig}%", fill=ui_theme.TEXT,
                                    font=("Segoe UI", 8, "bold"))
 
         # Legend - a horizontal row in the top margin, above the bars, so it no
@@ -2361,7 +2443,7 @@ class App(AppBase):
         for label, color in items:
             canvas.create_rectangle(lx, 6, lx + 10, 14, fill=color, outline="")
             canvas.create_text(lx + 14, 10, text=label, anchor="w",
-                               fill="#999999", font=("Segoe UI", 7))
+                               fill=ui_theme.TEXT_MUTED, font=("Segoe UI", 7))
             lx += 14 + len(label) * 5 + 16
 
     def _wifi_auto_refresh(self):
@@ -2381,6 +2463,7 @@ class App(AppBase):
 
     def force_stop(self):
         self.running = False
+        self._store_settings()  # the two targets can also be edited in the top bar
         try:
             self.parent.destroy()
         except tk.TclError:
@@ -2398,101 +2481,163 @@ class App(AppBase):
         self.engine.set_baseline(gw, dns, local_ip)
         messagebox.showinfo("Baseline", "Baseline saved (gateway + DNS + local IP).")
 
+    # ---------- Settings ----------
+
+    def _current_settings(self) -> Dict[str, Any]:
+        """Return the settings in use, as the dictionary that gets saved."""
+        now: Dict[str, Any] = {name: read_int(getattr(self, name), low)
+                               for name, (_label, low, _high) in SETTING_LIMITS.items()}
+        now.update({name: getattr(self, name).get().strip() for name in SETTING_TEXTS})
+        now["auto_export_enabled"] = bool(self.auto_export_enabled.get())
+        return now
+
+    def _use_settings(self, values: Dict[str, Any]) -> None:
+        """Put *values* to work; the next check already uses them."""
+        for name, value in values.items():
+            getattr(self, name).set(value)
+
+    def _store_settings(self) -> None:
+        """Save the settings to disk when they differ from the saved ones."""
+        now = self._current_settings()
+        if now != self.engine.settings:
+            self.engine.settings = now
+            self.engine.save_state()
+
     def show_settings(self):
-        """Show settings popup window"""
-        settings_window = ctk.CTkToplevel(self.parent)
-        settings_window.title("Network Monitor Settings")
-        settings_window.geometry("520x600")
-        settings_window.minsize(400, 350)
-        settings_window.transient(self.parent)
-        settings_window.grab_set()
+        """Show the settings window. Nothing changes until "Save" is pressed."""
+        win = ctk.CTkToplevel(self.parent)
+        win.title("Network Monitor Settings")
+        win.geometry("540x640")
+        win.minsize(460, 400)
+        ui_theme.attach_popup(win, self.parent)
+        win.grab_set()
 
-        # Scrollable main container
-        main_frame = ctk.CTkScrollableFrame(settings_window)
-        main_frame.pack(fill="both", expand=True, padx=8, pady=(4, 0))
+        # What is typed here is a copy; "Cancel" simply drops it.
+        now = self._current_settings()
+        draft = {name: tk.StringVar(master=win, value=str(now[name]))
+                 for name in (*SETTING_LIMITS, *SETTING_TEXTS)}
+        export_on = tk.BooleanVar(master=win, value=now["auto_export_enabled"])
 
-        # --- Monitoring ---
-        ctk.CTkLabel(main_frame, text="Monitoring", font=ctk.CTkFont(size=12, weight="bold")).pack(anchor="w", pady=(4, 2))
-        mon_grid = ctk.CTkFrame(main_frame)
-        mon_grid.pack(fill="x", padx=4, pady=2)
-        ctk.CTkLabel(mon_grid, text="Interval (ms):").grid(row=0, column=0, sticky="w", padx=(4,4), pady=2)
-        ttk.Spinbox(mon_grid, from_=800, to=30000, increment=200, textvariable=self.interval_ms, width=8).grid(row=0, column=1, sticky="w", pady=2)
-        ctk.CTkLabel(mon_grid, text="Ping timeout (ms):").grid(row=0, column=2, sticky="w", padx=(16,4), pady=2)
-        ttk.Spinbox(mon_grid, from_=300, to=5000, increment=100, textvariable=self.ping_timeout_ms, width=8).grid(row=0, column=3, sticky="w", pady=2)
+        # The buttons go first, so a small window never pushes them out.
+        bottom = ctk.CTkFrame(win, fg_color="transparent")
+        bottom.pack(side="bottom", fill="x", padx=14, pady=12)
+        problem = ctk.CTkLabel(bottom, text="", text_color=ui_theme.BAD,
+                               anchor="w", justify="left", wraplength=290)
+        problem.pack(side="left", fill="x", expand=True)
 
-        # --- Network ---
-        ctk.CTkLabel(main_frame, text="Network", font=ctk.CTkFont(size=12, weight="bold")).pack(anchor="w", pady=(8, 2))
-        net_grid = ctk.CTkFrame(main_frame)
-        net_grid.pack(fill="x", padx=4, pady=2)
-        net_grid.columnconfigure(1, weight=1)
-        fields = [
-            (0, "Gateway:", self.gateway),
-            (1, "DNS servers:", self.dns_text),
-            (2, "DNS domain:", self.dns_domain),
-        ]
-        for r, lbl, var in fields:
-            ctk.CTkLabel(net_grid, text=lbl).grid(row=r, column=0, sticky="w", padx=(4,4), pady=2)
-            ctk.CTkEntry(net_grid, textvariable=var).grid(row=r, column=1, sticky="ew", padx=(0,4), pady=2)
-        # Ping targets on same grid
-        ctk.CTkLabel(net_grid, text="Ping targets:").grid(row=3, column=0, sticky="w", padx=(4,4), pady=2)
-        tgt_frame = ctk.CTkFrame(net_grid, fg_color="transparent")
-        tgt_frame.grid(row=3, column=1, sticky="w", pady=2)
-        ctk.CTkEntry(tgt_frame, textvariable=self.target1, width=90).pack(side="left", padx=(0,4))
-        ctk.CTkEntry(tgt_frame, textvariable=self.target2, width=90).pack(side="left")
+        def save(_event=None):
+            values, trouble = check_settings(
+                {**{name: var.get() for name, var in draft.items()},
+                 "auto_export_enabled": export_on.get()})
+            if trouble:
+                problem.configure(text=trouble)
+                return
+            self._use_settings(values)
+            self._store_settings()
+            win.destroy()
 
-        # --- Sensitivity ---
-        ctk.CTkLabel(main_frame, text="Sensitivity", font=ctk.CTkFont(size=12, weight="bold")).pack(anchor="w", pady=(8, 2))
-        preset_row = ctk.CTkFrame(main_frame, fg_color="transparent")
-        preset_row.pack(fill="x", padx=4, pady=2)
-        presets = [("Strict", 80, 150), ("Normal", 120, 250), ("Relaxed", 200, 400), ("Wi-Fi tolerant", 300, 600)]
-        def apply_preset(elev, high):
-            self.thresh_elevated.set(elev)
-            self.thresh_high.set(high)
-        for name, elev, high in presets:
-            ctk.CTkButton(preset_row, text=name, width=90, height=26,
-                          command=lambda e=elev, h=high: apply_preset(e, h)).pack(side="left", padx=2)
-        thresh_row = ctk.CTkFrame(main_frame, fg_color="transparent")
-        thresh_row.pack(fill="x", padx=4, pady=4)
-        ctk.CTkLabel(thresh_row, text="Elevated (ms):").pack(side="left", padx=(0, 2))
-        ttk.Spinbox(thresh_row, from_=20, to=1000, increment=10, textvariable=self.thresh_elevated, width=5).pack(side="left", padx=(0, 12))
-        ctk.CTkLabel(thresh_row, text="High (ms):").pack(side="left", padx=(0, 2))
-        ttk.Spinbox(thresh_row, from_=50, to=2000, increment=10, textvariable=self.thresh_high, width=5).pack(side="left")
+        ctk.CTkButton(bottom, text="Save", width=90, fg_color=ui_theme.ACCENT,
+                      hover_color=ui_theme.ACCENT_HOVER, command=save).pack(side="right")
+        ctk.CTkButton(bottom, text="Cancel", width=80,
+                      command=win.destroy).pack(side="right", padx=8)
+        win.bind("<Return>", save)
+        win.bind("<Escape>", lambda _e: win.destroy())
 
-        # --- Auto Export ---
-        ctk.CTkLabel(main_frame, text="Auto Export", font=ctk.CTkFont(size=12, weight="bold")).pack(anchor="w", pady=(8, 2))
-        ctk.CTkCheckBox(main_frame, text="Enable auto export", variable=self.auto_export_enabled).pack(anchor="w", padx=4, pady=2)
-        exp_row = ctk.CTkFrame(main_frame, fg_color="transparent")
-        exp_row.pack(fill="x", padx=4, pady=2)
-        ctk.CTkLabel(exp_row, text="Time:").pack(side="left", padx=(0, 4))
-        ttk.Spinbox(exp_row, from_=0, to=23, increment=1, textvariable=self.auto_export_hour, width=3, wrap=True).pack(side="left")
-        ctk.CTkLabel(exp_row, text=":").pack(side="left")
-        ttk.Spinbox(exp_row, from_=0, to=59, increment=1, textvariable=self.auto_export_minute, width=3, wrap=True).pack(side="left", padx=(0,6))
-        for label, h, m in [("06:00", 6, 0), ("12:00", 12, 0), ("18:00", 18, 0), ("23:30", 23, 30)]:
-            ctk.CTkButton(exp_row, text=label, width=48, height=24,
-                          command=lambda hh=h, mm=m: (self.auto_export_hour.set(hh), self.auto_export_minute.set(mm))).pack(side="left", padx=2)
-        folder_row = ctk.CTkFrame(main_frame, fg_color="transparent")
-        folder_row.pack(fill="x", padx=4, pady=2)
-        ctk.CTkLabel(folder_row, text="Folder:").pack(side="left", padx=(0, 4))
-        ctk.CTkEntry(folder_row, textvariable=self.export_folder).pack(side="left", fill="x", expand=True)
+        page = ctk.CTkScrollableFrame(win, fg_color="transparent")
+        page.pack(fill="both", expand=True, padx=8, pady=(8, 0))
 
-        # --- Action buttons (outside scrollable, always visible at bottom) ---
-        button_frame = ctk.CTkFrame(settings_window)
-        button_frame.pack(fill="x", padx=8, pady=8)
-        ctk.CTkButton(button_frame, text="Save & Close", width=100, command=lambda: self.save_settings(settings_window)).pack(side="left", padx=4)
-        ctk.CTkButton(button_frame, text="Cancel", width=70, command=settings_window.destroy).pack(side="left", padx=4)
-        ctk.CTkButton(button_frame, text="Set Baseline", width=90, command=self.set_baseline).pack(side="left", padx=4)
-        
-    def save_settings(self, window):
-        """Save settings and close window"""
-        window.destroy()
+        def section(title: str) -> ctk.CTkFrame:
+            ctk.CTkLabel(page, text=title, font=(ui_theme.FONT_FAMILY, 14, "bold")
+                         ).pack(anchor="w", padx=4, pady=(10, 4))
+            card = ctk.CTkFrame(page, fg_color=ui_theme.SURFACE)
+            card.pack(fill="x", padx=4)
+            card.columnconfigure(1, weight=1)
+            return card
+
+        def row(card, line: int, label: str, name: str, hint: str = "", wide: bool = False):
+            ctk.CTkLabel(card, text=label, width=130, anchor="w").grid(
+                row=line, column=0, sticky="w", padx=(12, 8), pady=4)
+            box = ctk.CTkFrame(card, fg_color="transparent")
+            box.grid(row=line, column=1, sticky="ew", padx=(0, 12), pady=4)
+            ctk.CTkEntry(box, textvariable=draft[name], width=170 if name in SETTING_TEXTS else 70
+                         ).pack(side="left", fill="x" if wide else "none", expand=wide)
+            if hint:
+                ctk.CTkLabel(box, text=hint, text_color=ui_theme.TEXT_FAINT).pack(side="left", padx=8)
+
+        def limits(name: str, unit: str = "ms") -> str:
+            _label, low, high = SETTING_LIMITS[name]
+            return f"{unit}, {low} to {high}"
+
+        checks = section("Checks")
+        row(checks, 0, "Check every", "interval_ms", limits("interval_ms"))
+        row(checks, 1, "Ping timeout", "ping_timeout_ms", limits("ping_timeout_ms"))
+        row(checks, 2, "First internet target", "target1")
+        row(checks, 3, "Second internet target", "target2")
+        row(checks, 4, "Address to look up", "dns_domain")
+
+        slow = section("When is it slow?")
+        presets = ctk.CTkFrame(slow, fg_color="transparent")
+        presets.grid(row=0, column=0, columnspan=2, sticky="w", padx=10, pady=(8, 2))
+
+        def use_preset(elevated: int, high: int) -> None:
+            draft["thresh_elevated"].set(str(elevated))
+            draft["thresh_high"].set(str(high))
+
+        for name, elevated, high in (("Strict", 80, 150), ("Normal", 120, 250),
+                                     ("Relaxed", 200, 400), ("Wi-Fi tolerant", 300, 600)):
+            ctk.CTkButton(presets, text=name, width=90, height=26,
+                          command=lambda e=elevated, h=high: use_preset(e, h)).pack(side="left", padx=2)
+        row(slow, 1, "Slow from", "thresh_elevated", limits("thresh_elevated"))
+        row(slow, 2, "Very slow from", "thresh_high", limits("thresh_high"))
+
+        export = section("Daily export")
+        ctk.CTkCheckBox(export, text="Save a report file every day", variable=export_on).grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=12, pady=(10, 4))
+        ctk.CTkLabel(export, text="Time", width=130, anchor="w").grid(
+            row=1, column=0, sticky="w", padx=(12, 8), pady=4)
+        clock = ctk.CTkFrame(export, fg_color="transparent")
+        clock.grid(row=1, column=1, sticky="w", pady=4)
+        ctk.CTkEntry(clock, textvariable=draft["auto_export_hour"], width=40).pack(side="left")
+        ctk.CTkLabel(clock, text=":").pack(side="left", padx=4)
+        ctk.CTkEntry(clock, textvariable=draft["auto_export_minute"], width=40).pack(side="left")
+        ctk.CTkLabel(clock, text="24-hour clock", text_color=ui_theme.TEXT_FAINT).pack(side="left", padx=8)
+        row(export, 2, "Folder", "export_folder", wide=True)
+
+        router = section("Known good network")
+        ctk.CTkLabel(router, justify="left", anchor="w", wraplength=440, text_color=ui_theme.TEXT_MUTED,
+                     text=f"Now: router {self.gateway.get() or 'not found'}, "
+                          f"DNS {self.dns_text.get() or 'not found'}.\n"
+                          "The app warns you when these change. Did you change them yourself? "
+                          "Then mark today's as known good.").pack(anchor="w", padx=12, pady=(8, 4))
+        ctk.CTkButton(router, text="Mark as known good", width=150,
+                      command=self.set_baseline).pack(anchor="w", padx=12, pady=(0, 10))
+
+    # ---------- Clearing the lists ----------
 
     def clear_events(self):
+        """Empty the event list, after a yes."""
+        count = len(self.engine.events)
+        if not count or not messagebox.askyesno(
+                "Clear events", f"Clear {count} event(s) from the list?\n\n"
+                "Events since the last export are saved nowhere else.",
+                default="no", icon="warning"):
+            return
         self.engine.events.clear()
         self.refresh_events()
 
     def clear_incidents(self):
+        """Take finished incidents off the list, after a yes; open ones stay."""
+        still_open = set(self.engine.active_incidents.values())
+        everything = self.engine.incidents.snapshot()
+        keep = [inc for inc in everything if inc.id in still_open]
+        count = len(everything) - len(keep)
+        if not count or not messagebox.askyesno(
+                "Clear incidents", f"Clear {count} finished incident(s) from the list?\n\n"
+                "The history database keeps them, but the next export will not have them.",
+                default="no", icon="warning"):
+            return
         self.engine.incidents.clear()
-        self.engine.active_incidents.clear()
+        self.engine.incidents.extend(keep)
         self.refresh_incidents()
 
     def ai_export(self):
@@ -2548,8 +2693,8 @@ class App(AppBase):
             report = {
                 "generated_at": now_ts(),
                 "settings": {
-                    "interval_ms": int(self.interval_ms.get()),
-                    "ping_timeout_ms": int(self.ping_timeout_ms.get()),
+                    "interval_ms": read_int(self.interval_ms, 3000),
+                    "ping_timeout_ms": read_int(self.ping_timeout_ms, 1500),
                     "target1": self.target1.get().strip(),
                     "target2": self.target2.get().strip(),
                     "dns_domain": self.dns_domain.get().strip(),
@@ -2598,21 +2743,22 @@ class App(AppBase):
             "target1": self.target1.get().strip() or "8.8.8.8",
             "target2": self.target2.get().strip() or "1.1.1.1",
             "dns_domain": self.dns_domain.get().strip() or "google.com",
-            "ping_timeout_ms": int(self.ping_timeout_ms.get()),
+            "ping_timeout_ms": read_int(self.ping_timeout_ms, 1500),
         }
 
-        try:
+        # A check can take longer than the timer (during an outage), so never
+        # queue a second one: old checks would pile up and report late.
+        if not self._sampling:
+            self._sampling = True
             self.work_q.put_nowait(("sample", sample_params))
-        except (queue.Full, TypeError):
-            pass
 
         # Sync latency thresholds to engine
-        self.engine.thresh_elevated = self.thresh_elevated.get()
-        self.engine.thresh_high = self.thresh_high.get()
+        self.engine.thresh_elevated = read_int(self.thresh_elevated, 200)
+        self.engine.thresh_high = read_int(self.thresh_high, 400)
 
         # Sync export hour/minute to engine and check for auto export
-        self.engine.export_hour = self.auto_export_hour.get()
-        self.engine.export_minute = self.auto_export_minute.get()
+        self.engine.export_hour = read_int(self.auto_export_hour, 23)
+        self.engine.export_minute = read_int(self.auto_export_minute, 30)
         self.engine.auto_export_check(self.auto_export_enabled, self.auto_export_hour, self.export_folder)
 
         # Reduce refresh frequency to improve performance
@@ -2621,20 +2767,21 @@ class App(AppBase):
         self._refresh_counter += 1
         
         if self._refresh_counter % 5 == 0:
-            self.refresh_incidents()
-            self.refresh_events()
+            self._refresh_open_table()
         if self._refresh_counter % 10 == 0:
             self.refresh_diagnostics()
 
         # Dynamic interval: faster polling during active incidents
-        base_ms = int(self.interval_ms.get())
+        base_ms = read_int(self.interval_ms, 3000)
         status = self.engine.last_status
-        has_active = bool(self.engine.active_incidents)
+        # A copy: the worker adds and removes incidents while this runs.
+        active = [self.engine._find_incident(iid)
+                  for iid in list(self.engine.active_incidents.values())]
+        has_active = bool(active)
 
-        if status == "DOWN" or (has_active and any(
-                self.engine._sev_rank(self.engine._find_incident(iid).severity) >= 3
-                for iid in self.engine.active_incidents.values()
-                if self.engine._find_incident(iid))):
+        if status == "DOWN" or any(
+                inc is not None and self.engine._sev_rank(inc.severity) >= 3
+                for inc in active):
             # Critical/DOWN: poll every 1.5s for precise timing
             interval = max(1500, base_ms // 3)
         elif status == "DEGRADED" or has_active:
@@ -2645,6 +2792,22 @@ class App(AppBase):
             interval = max(1500, base_ms)
 
         self.after(interval, self.tick)
+
+    def _refresh_open_table(self):
+        """Refresh the incidents or events table, whichever is on screen."""
+        tab = self.nb.get()
+        if tab.startswith("Incidents"):
+            self.refresh_incidents()
+        elif tab.startswith("Events"):
+            self.refresh_events()
+
+    def _dns_servers(self) -> List[str]:
+        """Return the DNS servers, asking Windows at most every 15 s (worker thread)."""
+        checked, servers = self._dns_cache
+        if not servers or time.monotonic() - checked > 15:
+            servers = get_dns_servers()
+            self._dns_cache = (time.monotonic(), servers)
+        return servers
 
     def _worker_loop(self):
         while self.running:
@@ -2658,12 +2821,14 @@ class App(AppBase):
                     self._do_sample(job[1])
                 except (OSError, ValueError, KeyError, AttributeError) as e:
                     self.engine.log_event("WARN", "DEGRADED", "Sampling error", {"error": str(e)})
+                finally:
+                    self._sampling = False
 
     def _do_sample(self, params: Dict[str, Any]):
         local_ip, ifname = get_default_route_interface_ip()
         gw = get_default_gateway() or params["gateway"]
 
-        dns = get_dns_servers()
+        dns = self._dns_servers()
         dns_server_for_test = dns[0] if dns else (gw if gw else None)
 
         wifi = netsh_wlan_info()
@@ -2961,9 +3126,6 @@ class App(AppBase):
         self._update_live_chart()
 
     def refresh_incidents(self):
-        for i in self.inc_tree.get_children():
-            self.inc_tree.delete(i)
-
         fc = self.filter_category.get()
         fs = self.filter_severity.get()
         incidents = list(self.engine.incidents.snapshot())
@@ -2971,6 +3133,7 @@ class App(AppBase):
         # newest first
         incidents.reverse()
 
+        rows = []
         for inc in incidents[:1200]:
             if fc != "ALL" and inc.category != fc:
                 continue
@@ -2993,13 +3156,12 @@ class App(AppBase):
             if not inc.end_time:
                 tags.append("open")
 
-            self.inc_tree.insert(
-                "",
-                "end",
-                iid=f"inc-{inc.id}",
-                values=(inc.start_time, end, dur, inc.severity, inc.category, inc.cause),
-                tags=tags,
-            )
+            rows.append((
+                f"inc-{inc.id}",
+                (inc.start_time, end, dur, inc.severity, inc.category, inc.cause),
+                tags,
+            ))
+        sync_rows(self.inc_tree, rows)
 
     def show_incident_details(self):
         sel = self.inc_tree.selection()
@@ -3182,15 +3344,14 @@ Duration: {inc.duration or 'Still ongoing'}
         return friendly
 
     def refresh_events(self):
-        for i in self.event_tree.get_children():
-            self.event_tree.delete(i)
-
         fc = self.filter_category.get()
         fs = self.filter_severity.get()
         events = list(self.engine.events.snapshot())
         events.reverse()
 
-        for idx, e in enumerate(events[:1200]):
+        rows = []
+        self._event_rows = {}
+        for e in events[:1200]:
             if fc != "ALL" and e.category != fc:
                 continue
             if fs != "ALL" and e.severity != fs:
@@ -3204,18 +3365,18 @@ Duration: {inc.duration or 'Still ongoing'}
                 tags.append("info")
             if e.category == "SECURITY":
                 tags.append("security")
-            self.event_tree.insert("", "end", iid=f"e-{idx}", values=(e.timestamp, e.severity, e.category, e.title), tags=tags)
+            iid = f"e-{id(e)}"  # the live event object: same event, same id
+            self._event_rows[iid] = e
+            rows.append((iid, (e.timestamp, e.severity, e.category, e.title), tags))
+        sync_rows(self.event_tree, rows)
 
     def show_event_details(self):
         sel = self.event_tree.selection()
         if not sel:
             return
-        iid = sel[0]
-        idx = int(iid.split("-")[1])
-        recent = list(reversed(self.engine.events.snapshot()[-1600:]))
-        if idx < 0 or idx >= len(recent):
+        e = self._event_rows.get(sel[0])
+        if e is None:
             return
-        e = recent[idx]
         text = json.dumps(asdict(e), indent=2, ensure_ascii=False)
         self.event_details.configure(state="normal")
         self.event_details.delete("1.0", "end")
@@ -3329,13 +3490,13 @@ Duration: {inc.duration or 'Still ongoing'}
         recent = [(t, s) for t, s in recent if t >= cutoff]
 
         series = [
-            {"label": "GW RTT", "color": "#00BFFF", "axis": "left",
+            {"label": "GW RTT", "color": ui_theme.INFO, "axis": "left",
              "points": [(t, s.gw_rtt) for t, s in recent]},
-            {"label": "Inet 1", "color": "#FFD700", "axis": "left",
+            {"label": "Inet 1", "color": ui_theme.WARN, "axis": "left",
              "points": [(t, s.inet_rtt) for t, s in recent]},
-            {"label": "Inet 2", "color": "#FF6347", "axis": "left",
+            {"label": "Inet 2", "color": ui_theme.BAD, "axis": "left",
              "points": [(t, s.inet2_rtt) for t, s in recent]},
-            {"label": "Signal %", "color": "#00FF88", "axis": "right",
+            {"label": "Signal %", "color": ui_theme.GOOD, "axis": "right",
              "points": [(t, s.wifi_signal_pct if s.wifi_signal_pct >= 0 else None)
                         for t, s in recent]},
         ]
@@ -3358,7 +3519,7 @@ Duration: {inc.duration or 'Still ongoing'}
         if not start_dt:
             canvas.delete("all")
             canvas.create_text(w // 2, h // 2, text="No timestamp",
-                               fill="#666666", font=("Segoe UI", 9))
+                               fill=ui_theme.TEXT_FAINT, font=("Segoe UI", 9))
             return
 
         # Add 30s buffer on each side
@@ -3372,15 +3533,15 @@ Duration: {inc.duration or 'Still ongoing'}
             canvas.delete("all")
             canvas.create_text(w // 2, h // 2,
                                text="No sample data for this incident\n(data may have been pruned)",
-                               fill="#666666", font=("Segoe UI", 9), justify="center")
+                               fill=ui_theme.TEXT_FAINT, font=("Segoe UI", 9), justify="center")
             return
 
         series = [
-            {"label": "GW RTT", "color": "#00BFFF", "axis": "left",
+            {"label": "GW RTT", "color": ui_theme.INFO, "axis": "left",
              "points": [(t, s.gw_rtt) for t, s in incident_data]},
-            {"label": "Inet 1", "color": "#FFD700", "axis": "left",
+            {"label": "Inet 1", "color": ui_theme.WARN, "axis": "left",
              "points": [(t, s.inet_rtt) for t, s in incident_data]},
-            {"label": "Inet 2", "color": "#FF6347", "axis": "left",
+            {"label": "Inet 2", "color": ui_theme.BAD, "axis": "left",
              "points": [(t, s.inet2_rtt) for t, s in incident_data]},
         ]
         self._draw_line_chart(canvas, series, w, h, show_legend=True)
@@ -3401,16 +3562,16 @@ Duration: {inc.duration or 'Still ongoing'}
             # Start marker (red dashed)
             sx = mx(start_dt.timestamp())
             if ml <= sx <= ml + dw:
-                canvas.create_line(sx, mt_m, sx, h - mb_m, fill="#ff4444", dash=(4, 3), width=1)
-                canvas.create_text(sx, h - mb_m + 8, text="START", fill="#ff4444",
+                canvas.create_line(sx, mt_m, sx, h - mb_m, fill=ui_theme.BAD, dash=(4, 3), width=1)
+                canvas.create_text(sx, h - mb_m + 8, text="START", fill=ui_theme.BAD,
                                    font=("Segoe UI", 6))
 
             # End marker (green dashed)
             if inc.end_time:
                 ex = mx(end_dt.timestamp())
                 if ml <= ex <= ml + dw:
-                    canvas.create_line(ex, mt_m, ex, h - mb_m, fill="#44cc44", dash=(4, 3), width=1)
-                    canvas.create_text(ex, h - mb_m + 8, text="END", fill="#44cc44",
+                    canvas.create_line(ex, mt_m, ex, h - mb_m, fill=ui_theme.GOOD, dash=(4, 3), width=1)
+                    canvas.create_text(ex, h - mb_m + 8, text="END", fill=ui_theme.GOOD,
                                        font=("Segoe UI", 6))
 
     def refresh_diagnostics(self):
@@ -3501,8 +3662,7 @@ def run_tool():
         # globally (Main.py / _runner.py); launched standalone they are not, so
         # without this the un-tinted CTk frames fall back to the system light
         # theme and render white around the explicitly-dark cards and boxes.
-        ctk.set_appearance_mode("Dark")
-        ctk.set_default_color_theme("blue")
+        ui_theme.apply_app_theme()
     try:
         if tk._default_root is None:
             if HAS_CTK:

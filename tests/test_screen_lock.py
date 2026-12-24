@@ -393,3 +393,47 @@ class TestVirtualScreenFallback:
         monkeypatch.setattr(screen_lock.sys, "platform", "linux")
         rect = screen_lock.get_virtual_screen_rect(fallback=(800, 600))
         assert rect == (0, 0, 800, 600)
+
+
+class TestUnlockCombo:
+    """Ctrl+Alt+U must unlock under every keyboard layout."""
+
+    @pytest.fixture
+    def press(self, monkeypatch):
+        """Install the hook on a fake keyboard; return (press keys, unlock count)."""
+        seen = []
+
+        class FakeKeyboard:
+            KEY_DOWN, KEY_UP = "down", "up"
+            hook = staticmethod(lambda handler, suppress=False: seen.append(handler))
+            block_key = staticmethod(lambda combo: combo)
+
+        unlocks = []
+        monkeypatch.setattr(screen_lock, "_kb", FakeKeyboard, raising=False)
+        monkeypatch.setattr(screen_lock, "HAS_KEYBOARD", True)
+        monkeypatch.setattr(screen_lock, "_schedule_unlock", unlocks.append)
+        app = object.__new__(screen_lock.ScreenLockApp)
+        app._config, app._canvas = {}, None
+        assert app._install_hook()
+
+        def send(*keys):
+            for name, scan_code in keys:
+                event = type("Event", (), dict(name=name, scan_code=scan_code, event_type="down"))
+                assert not seen[0](event)  # a falsy answer keeps the key from Windows
+            return len(unlocks)
+
+        return send
+
+    CTRL, ALT = ("ctrl", 29), ("alt", 56)
+
+    def test_latin_layout(self, press):
+        assert press(self.CTRL, self.ALT, ("u", 22)) == 1
+
+    def test_greek_layout(self, press):
+        assert press(("right ctrl", 29), ("left alt", 56), ("\u03b8", 22)) == 1
+
+    def test_u_without_both_modifiers_stays_locked(self, press):
+        assert press(self.CTRL, ("\u03b8", 22)) == 0
+
+    def test_other_keys_stay_locked(self, press):
+        assert press(self.CTRL, self.ALT, ("i", 23), ("\u03b9", 23)) == 0

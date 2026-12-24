@@ -43,12 +43,16 @@ except ImportError:
     _send2trash = None  # type: ignore
     _HAS_SEND2TRASH = False
 
+from tools._common import ui_theme as theme
 from tools._common.exceptions import narrow_excepts
+from tools._common.fast_walk import dir_size, first_symlink, walk_files
 from tools._common.logging import get_logger
+from tools._common.recycle_bin import free_room
+from tools._common.threadsafe import safe_after
 
 # ──────────────────────────────────────────────
 TOOL_NAME = "System Cleaner Pro"
-TOOL_DESC = "Safely free disk space and optimise RAM — preview sizes before deleting"
+TOOL_DESCRIPTION = "Frees disk space and memory. Shows sizes before it deletes."
 log = get_logger(__name__)
 
 _CREATE_NO_WINDOW = 0x08000000
@@ -73,6 +77,10 @@ class DeleteMode(Enum):
 
 DEFAULT_DELETE_MODE = DeleteMode.TRASH
 
+# TEMP also holds the working files of programs that are open right now, so
+# anything touched within this time stays.
+KEEP_RECENT_SECONDS = 24 * 3600
+
 
 def _log_struct(event: str, **fields) -> None:
     """Emit a structured JSON log line to stderr (pre-A4 shared logger)."""
@@ -87,21 +95,13 @@ def _log_struct(event: str, **fields) -> None:
 def _tree_has_symlink(root_path: str) -> Optional[str]:
     """Return the first symlink found anywhere under ``root_path``, or None.
 
-    Uses ``os.walk(followlinks=False)`` so the walk never crosses a symlink.
-    We check both directory and file entries at every level because a
-    symlink that points outside ``root_path`` would otherwise allow an
-    ``rmtree``/``send2trash`` call to affect state beyond the intended
-    target. Returns the absolute path of the first offender for logging.
+    The walk never crosses a symlink. We check both directory and file
+    entries at every level because a symlink that points outside
+    ``root_path`` would otherwise allow an ``rmtree``/``send2trash`` call to
+    affect state beyond the intended target. Returns the absolute path of
+    the first offender for logging.
     """
-    try:
-        for dirpath, dirnames, filenames in os.walk(root_path, followlinks=False):
-            for name in dirnames + filenames:
-                full = os.path.join(dirpath, name)
-                if os.path.islink(full):
-                    return full
-    except OSError:
-        pass
-    return None
+    return first_symlink(root_path)
 
 
 # ──────────────────────────────────────────────
@@ -139,23 +139,24 @@ def format_size(n: int) -> str:
 
 
 def _dir_size(path: str) -> int:
-    total = 0
-    try:
-        for root, dirs, files in os.walk(path):
-            for f in files:
-                try:
-                    total += os.path.getsize(os.path.join(root, f))
-                except OSError:
-                    pass
-    except OSError:
-        pass
-    return total
+    return dir_size(path)
+
+
+def _newest_change(path: str) -> float:
+    """Return when *path*, or any file below it, was last created or changed."""
+    own = os.stat(path)
+    newest = max(own.st_mtime, own.st_ctime)
+    if os.path.isdir(path):
+        for _entry, st in walk_files(path):
+            newest = max(newest, st.st_mtime, st.st_ctime)
+    return newest
 
 
 def _delete_dir_contents(
     path: str,
     log_cb: Callable[[str], None],
     mode: DeleteMode = DEFAULT_DELETE_MODE,
+    keep_recent: bool = False,
 ) -> int:
     """Delete everything inside ``path`` (not the folder itself).
 
@@ -169,12 +170,16 @@ def _delete_dir_contents(
 
     * ``DRY_RUN``  — accumulate size only, do not touch disk.
     * ``TRASH``    — move each entry to the recycle bin via ``send2trash``.
+      Entries that no longer fit in the bin stay where they are, because
+      Windows would delete them for good without asking.
     * ``PERMANENT`` — unlink/rmtree with narrow per-entry error handling.
 
     Args:
         path: Absolute directory whose contents should be removed.
         log_cb: Callback that receives human-readable status lines.
         mode: Delete strategy (see :class:`DeleteMode`).
+        keep_recent: Leave entries alone that changed in the last
+            ``KEEP_RECENT_SECONDS``.
 
     Returns:
         Total bytes "freed" (in DRY_RUN, bytes that *would* be freed).
@@ -190,6 +195,9 @@ def _delete_dir_contents(
 
     freed = 0
     skipped = 0
+    recent = 0
+    no_room = 0
+    room = free_room(path) if mode is DeleteMode.TRASH else None
     try:
         entries = os.listdir(path)
     except OSError as exc:
@@ -208,9 +216,14 @@ def _delete_dir_contents(
 
         try:
             size = _dir_size(full) if os.path.isdir(full) else os.path.getsize(full)
+            is_recent = keep_recent and time.time() - _newest_change(full) < KEEP_RECENT_SECONDS
         except OSError as exc:
             skipped += 1
             _log_struct("stat_failed", path=full, errno=getattr(exc, "errno", None))
+            continue
+
+        if is_recent:
+            recent += 1
             continue
 
         if mode is DeleteMode.DRY_RUN:
@@ -229,9 +242,15 @@ def _delete_dir_contents(
                 continue
 
         if mode is DeleteMode.TRASH:
+            if room is not None and size > room:
+                no_room += 1
+                _log_struct("recycle_bin_full", path=full, bytes=size, room=room)
+                continue
             try:
                 _send2trash(full)
                 freed += size
+                if room is not None:
+                    room -= size
                 _log_struct("trashed", path=full, bytes=size)
             except OSError as exc:  # send2trash.TrashPermissionError subclasses OSError
                 skipped += 1
@@ -260,6 +279,11 @@ def _delete_dir_contents(
                 error=str(exc),
             )
 
+    if recent:
+        log_cb(f"  Kept {recent} item(s) that changed in the last 24 hours")
+    if no_room:
+        log_cb(f"  Kept {no_room} item(s) that do not fit in the Recycle Bin")
+        log_cb("  Empty the Recycle Bin first, then clean again")
     if skipped:
         log_cb(f"  Skipped {skipped} locked/protected entry(ies)")
     return freed
@@ -448,10 +472,12 @@ CATEGORIES = [
     {
         "key":     "user_temp",
         "label":   "User TEMP Folder",
-        "path":    os.path.expandvars("%TEMP%"),
+        # Not %TEMP%: a shell can point that at a folder with real work in it.
+        "path":    os.path.expandvars(r"%LOCALAPPDATA%\Temp"),
         "type":    "dir_contents",
         "admin":   False,
-        "desc":    "Temporary files created by apps and Windows",
+        "desc":    "Temporary files older than 24 hours",
+        "keep_recent": True,
         "section": "Temp & Junk Files",
     },
     {
@@ -460,7 +486,8 @@ CATEGORIES = [
         "path":    os.path.expandvars(r"%SystemRoot%\Temp"),
         "type":    "dir_contents",
         "admin":   True,
-        "desc":    "System-wide temp files -- requires Administrator",
+        "desc":    "System-wide temp files older than 24 hours -- requires Administrator",
+        "keep_recent": True,
         "section": None,
     },
     {
@@ -469,7 +496,8 @@ CATEGORIES = [
         "path":    None,
         "type":    "recycle_bin",
         "admin":   False,
-        "desc":    "Empties the Recycle Bin for all drives",
+        "desc":    "Empties the Recycle Bin for all drives -- cannot be undone",
+        "permanent": True,
         "section": None,
     },
     {
@@ -506,7 +534,8 @@ CATEGORIES = [
         "path":    None,
         "type":    "delivery_opt",
         "admin":   True,
-        "desc":    "Windows P2P update sharing files -- can grow to several GB",
+        "desc":    "Windows P2P update sharing files -- cannot be undone",
+        "permanent": True,
         "section": None,
     },
     {
@@ -515,7 +544,8 @@ CATEGORIES = [
         "path":    None,
         "type":    "event_logs",
         "admin":   True,
-        "desc":    "Application, System, Security logs -- clears with wevtutil",
+        "desc":    "Application, System, Security logs -- cannot be undone",
+        "permanent": True,
         "section": None,
     },
     # ── Browser & App Caches ──
@@ -571,7 +601,8 @@ CATEGORIES = [
         "path":    None,
         "type":    "clipboard",
         "admin":   False,
-        "desc":    "Wipes whatever is currently on the clipboard",
+        "desc":    "Wipes whatever is on the clipboard now -- cannot be undone",
+        "permanent": True,
         "section": "Quick Actions",
     },
     {
@@ -622,30 +653,30 @@ class App(ctk.CTkFrame):
         self.pack(fill="both", expand=True, padx=8, pady=8)
 
         # == Header bar ==
-        hdr = ctk.CTkFrame(self, height=52, corner_radius=8, fg_color="#1e2940")
+        hdr = ctk.CTkFrame(self, height=52, corner_radius=8, fg_color=theme.INFO_TINT)
         hdr.pack(fill="x", pady=(0, 8))
         hdr.pack_propagate(False)
 
         ctk.CTkLabel(
             hdr, text="System Cleaner Pro",
             font=ctk.CTkFont(size=16, weight="bold"),
-            text_color="#4fc3f7",
+            text_color=theme.INFO,
         ).pack(side="left", padx=14)
 
         # Uptime badge
         self._uptime_label = ctk.CTkLabel(
             hdr, text="Uptime: ...",
-            font=ctk.CTkFont(size=11),
-            text_color="#aaaaaa",
+            font=ctk.CTkFont(size=12),
+            text_color=theme.TEXT_MUTED,
         )
         self._uptime_label.pack(side="left", padx=(20, 0))
 
         # Admin badge
-        admin_color = "#4caf50" if self._is_admin else "#ff9800"
+        admin_color = theme.GOOD if self._is_admin else theme.WARN
         admin_text  = "Admin: YES" if self._is_admin else "Admin: NO (some items disabled)"
         ctk.CTkLabel(
             hdr, text=admin_text,
-            font=ctk.CTkFont(size=11),
+            font=ctk.CTkFont(size=12),
             text_color=admin_color,
         ).pack(side="right", padx=14)
 
@@ -679,16 +710,17 @@ class App(ctk.CTkFrame):
                 ctk.CTkLabel(
                     sec_frm,
                     text=f"  {section}",
-                    font=ctk.CTkFont(size=11, weight="bold"),
-                    text_color="#6688bb",
+                    font=ctk.CTkFont(size=12, weight="bold"),
+                    text_color=theme.INFO,
                     anchor="w",
                 ).pack(side="left")
 
             key  = cat["key"]
-            bvar = tk.BooleanVar(value=True)
+            # What cannot be undone is never ticked for the user.
+            bvar = tk.BooleanVar(value=not cat.get("permanent"))
             self._check_vars[key] = bvar
 
-            row = ctk.CTkFrame(scroll, corner_radius=6, fg_color="#1e1e2e")
+            row = ctk.CTkFrame(scroll, corner_radius=6, fg_color=theme.SURFACE)
             row.pack(fill="x", pady=2, padx=2)
 
             top = ctk.CTkFrame(row, fg_color="transparent")
@@ -707,19 +739,19 @@ class App(ctk.CTkFrame):
 
             lbl = ctk.CTkLabel(
                 top, text="...",
-                font=ctk.CTkFont(size=11),
-                text_color="#aaaaaa",
+                font=ctk.CTkFont(size=12),
+                text_color=theme.TEXT_MUTED,
                 width=80,
                 anchor="e",
             )
             lbl.pack(side="right")
             self._size_labels[key] = lbl
 
-            desc_color = "#888888" if not disabled else "#555555"
+            desc_color = theme.TEXT_OFF if disabled else theme.TEXT_FAINT
             ctk.CTkLabel(
                 row,
                 text=f"  {cat['desc']}",
-                font=ctk.CTkFont(size=10),
+                font=ctk.CTkFont(size=12),
                 text_color=desc_color,
                 anchor="w",
             ).pack(anchor="w", padx=6, pady=(0, 4))
@@ -731,24 +763,24 @@ class App(ctk.CTkFrame):
         ctk.CTkButton(
             btn_row, text="Rescan", width=80,
             command=self._start_size_scan,
-            fg_color="#2b4a6f",
+            fg_color=theme.CONTROL,
         ).pack(side="left", padx=(0, 4))
         ctk.CTkButton(
             btn_row, text="All", width=55,
             command=lambda: self._select_all(True),
-            fg_color="#333355",
+            fg_color=theme.CONTROL,
         ).pack(side="left", padx=(0, 4))
         ctk.CTkButton(
             btn_row, text="None", width=55,
             command=lambda: self._select_all(False),
-            fg_color="#333355",
+            fg_color=theme.CONTROL,
         ).pack(side="left")
 
         self._clean_btn = ctk.CTkButton(
             left, text="Clean Selected",
             height=38,
             font=ctk.CTkFont(size=13, weight="bold"),
-            fg_color="#2e7d32", hover_color="#1b5e20",
+            fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER,
             command=self._clean_selected,
         )
         self._clean_btn.pack(fill="x", padx=8, pady=(6, 0))
@@ -759,21 +791,21 @@ class App(ctk.CTkFrame):
 
         self._preview_btn = ctk.CTkButton(
             action_row, text="Preview (dry-run)",
-            fg_color="#394b6e", hover_color="#2a3955",
+            fg_color=theme.CONTROL, hover_color=theme.ACCENT_HOVER,
             command=self._preview_selected,
         )
         self._preview_btn.pack(side="left", fill="x", expand=True, padx=(0, 4))
 
         self._cancel_btn = ctk.CTkButton(
             action_row, text="Cancel",
-            fg_color="#8c3030", hover_color="#611f1f",
+            fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
             command=self._cancel_clean,
             state="disabled",
         )
         self._cancel_btn.pack(side="left", fill="x", expand=True)
 
         # == Left: RAM section ==
-        sep = ctk.CTkFrame(left, height=1, fg_color="#444444")
+        sep = ctk.CTkFrame(left, height=1, fg_color=theme.CONTROL)
         sep.pack(fill="x", padx=8, pady=(8, 6))
 
         ctk.CTkLabel(
@@ -783,7 +815,7 @@ class App(ctk.CTkFrame):
 
         self._ram_label = ctk.CTkLabel(
             left, text="RAM: measuring...",
-            font=ctk.CTkFont(size=11), text_color="#aaaaaa",
+            font=ctk.CTkFont(size=12), text_color=theme.TEXT_MUTED,
         )
         self._ram_label.pack(anchor="w", padx=12, pady=(2, 4))
 
@@ -793,7 +825,7 @@ class App(ctk.CTkFrame):
         self._ram_btn = ctk.CTkButton(
             ram_row, text="Trim Working Sets",
             width=145,
-            fg_color="#5c3a9e", hover_color="#3d2670",
+            fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
             command=self._start_ram_optimize,
         )
         self._ram_btn.pack(side="left", padx=(0, 4))
@@ -801,7 +833,7 @@ class App(ctk.CTkFrame):
         self._standby_btn = ctk.CTkButton(
             ram_row, text="Purge Standby RAM",
             width=155,
-            fg_color="#7b1fa2", hover_color="#4a148c",
+            fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
             command=self._start_standby_purge,
         )
         self._standby_btn.pack(side="left")
@@ -810,12 +842,12 @@ class App(ctk.CTkFrame):
 
         self._ram_freed_label = ctk.CTkLabel(
             left, text="",
-            font=ctk.CTkFont(size=11), text_color="#4caf50",
+            font=ctk.CTkFont(size=12), text_color=theme.GOOD,
         )
         self._ram_freed_label.pack(anchor="w", padx=12, pady=(2, 0))
 
         # == Left: Explorer restart ==
-        sep2 = ctk.CTkFrame(left, height=1, fg_color="#444444")
+        sep2 = ctk.CTkFrame(left, height=1, fg_color=theme.CONTROL)
         sep2.pack(fill="x", padx=8, pady=(6, 6))
 
         explorer_row = ctk.CTkFrame(left, fg_color="transparent")
@@ -825,7 +857,7 @@ class App(ctk.CTkFrame):
             explorer_row,
             text="Restart Explorer",
             width=145,
-            fg_color="#bf360c", hover_color="#8c2700",
+            fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
             command=self._restart_explorer,
         )
         self._explorer_btn.pack(side="left", padx=(0, 8))
@@ -833,8 +865,8 @@ class App(ctk.CTkFrame):
         ctk.CTkLabel(
             explorer_row,
             text="Frees leaked RAM + unlocks caches",
-            font=ctk.CTkFont(size=10),
-            text_color="#888888",
+            font=ctk.CTkFont(size=12),
+            text_color=theme.TEXT_FAINT,
         ).pack(side="left")
 
         # == Right: live log ==
@@ -845,25 +877,25 @@ class App(ctk.CTkFrame):
 
         self._log_box = ctk.CTkTextbox(
             right,
-            font=ctk.CTkFont(family="Consolas", size=11),
+            font=ctk.CTkFont(family="Consolas", size=12),
             wrap="word",
             state="disabled",
         )
         self._log_box.pack(fill="both", expand=True, padx=8, pady=(0, 6))
 
         # Status bar
-        status_bar = ctk.CTkFrame(right, height=30, fg_color="#111111", corner_radius=6)
+        status_bar = ctk.CTkFrame(right, height=30, fg_color=theme.INSET, corner_radius=6)
         status_bar.pack(fill="x", padx=8, pady=(0, 8))
         status_bar.pack_propagate(False)
 
         ctk.CTkLabel(
             status_bar, text="Session total freed:",
-            font=ctk.CTkFont(size=11), text_color="#888888",
+            font=ctk.CTkFont(size=12), text_color=theme.TEXT_FAINT,
         ).pack(side="left", padx=10)
 
         self._total_label = ctk.CTkLabel(
             status_bar, text="0 B",
-            font=ctk.CTkFont(size=11, weight="bold"), text_color="#4fc3f7",
+            font=ctk.CTkFont(size=12, weight="bold"), text_color=theme.INFO,
         )
         self._total_label.pack(side="left")
 
@@ -877,15 +909,15 @@ class App(ctk.CTkFrame):
             days = td.total_seconds() / 86400
 
             if days >= 14:
-                color = "#f44336"
+                color = theme.BAD
                 text += "  !!  RESTART RECOMMENDED"
             elif days >= 7:
-                color = "#ff9800"
+                color = theme.WARN
                 text += "  !  Consider restarting"
             elif days >= 3:
-                color = "#ffeb3b"
+                color = theme.WARN
             else:
-                color = "#4caf50"
+                color = theme.GOOD
 
             self._uptime_label.configure(text=text, text_color=color)
         except (tk.TclError, AttributeError):
@@ -908,7 +940,9 @@ class App(ctk.CTkFrame):
             bvar.set(value)
 
     def _log(self, msg: str):
-        self.after(0, lambda m=msg: self._log_ui(m))
+        # Called from every worker thread — safe_after so a mid-run window
+        # close doesn't throw out of the worker.
+        safe_after(self, 0, lambda m=msg: self._log_ui(m))
 
     def _log_ui(self, msg: str):
         self._log_box.configure(state="normal")
@@ -927,9 +961,9 @@ class App(ctk.CTkFrame):
         for key, lbl in self._size_labels.items():
             cat = next(c for c in CATEGORIES if c["key"] == key)
             if cat["type"] in _NO_SIZE_TYPES:
-                lbl.configure(text="N/A", text_color="#555555")
+                lbl.configure(text="N/A", text_color=theme.TEXT_FAINT)
             else:
-                lbl.configure(text="...", text_color="#888888")
+                lbl.configure(text="...", text_color=theme.TEXT_FAINT)
         threading.Thread(target=self._scan_worker, daemon=True).start()
 
     def _scan_worker(self):
@@ -939,7 +973,7 @@ class App(ctk.CTkFrame):
             size  = None
 
             if ctype in _NO_SIZE_TYPES:
-                self.after(0, lambda k=key: self._update_size_label(k, None))
+                safe_after(self, 0, lambda k=key: self._update_size_label(k, None))
                 continue
 
             if ctype == "recycle_bin":
@@ -965,25 +999,25 @@ class App(ctk.CTkFrame):
             else:
                 size = 0
 
-            self.after(0, lambda k=key, s=size: self._update_size_label(k, s))
+            safe_after(self, 0, lambda k=key, s=size: self._update_size_label(k, s))
 
-        self.after(0, self._scan_done)
+        safe_after(self, 0, self._scan_done)
 
     def _update_size_label(self, key: str, size):
         lbl = self._size_labels[key]
         if size is None:
-            lbl.configure(text="N/A", text_color="#555555")
+            lbl.configure(text="N/A", text_color=theme.TEXT_FAINT)
             return
         self._size_cache[key] = size
         text = format_size(size)
         if size == 0:
-            color = "#555555"
+            color = theme.TEXT_FAINT
         elif size >= 50 * 1024 * 1024:
-            color = "#ff9800"
+            color = theme.WARN
         elif size >= 10 * 1024 * 1024:
-            color = "#ffeb3b"
+            color = theme.WARN
         else:
-            color = "#aaaaaa"
+            color = theme.TEXT_MUTED
         lbl.configure(text=text, text_color=color)
 
     def _scan_done(self):
@@ -1027,23 +1061,37 @@ class App(ctk.CTkFrame):
     def _build_confirmation_body(self, selected: list, mode: DeleteMode) -> str:
         """Compose the confirmation-dialog body with per-category size + path + badge."""
         lines = [f"Clean {len(selected)} selected item(s)?", ""]
-        trash_badge = "[Recycle Bin]" if mode is DeleteMode.TRASH else "[PERMANENT]"
         for cat in selected:
+            if cat["type"] == "dns_flush":
+                badge = "[no files]"
+            elif cat.get("permanent") or mode is not DeleteMode.TRASH:
+                badge = "[PERMANENT]"
+            else:
+                badge = "[Recycle Bin]"
             key = cat["key"]
             size = self._size_cache.get(key)
             if cat["type"] in _NO_SIZE_TYPES or size is None:
                 size_txt = "n/a"
             else:
                 size_txt = format_size(size)
+                if cat.get("keep_recent"):
+                    size_txt += " in total; what changed in the last 24 hours stays"
             target = self._describe_target(cat)
-            lines.append(f"- {cat['label']}  {trash_badge}")
+            lines.append(f"- {cat['label']}  {badge}")
             lines.append(f"    size: {size_txt}")
             lines.append(f"    path: {target}")
         lines.append("")
-        if mode is DeleteMode.TRASH:
-            lines.append("Files go to the Recycle Bin and can be restored.")
-        else:
+        forever = [c["label"] for c in selected if c.get("permanent")]
+        if mode is not DeleteMode.TRASH:
             lines.append("PERMANENT delete -- this cannot be undone.")
+            return "\n".join(lines)
+        if forever:
+            lines.append(f"CANNOT BE UNDONE: {', '.join(forever)}.")
+        if any(c["type"] == "recycle_bin" for c in selected):
+            lines.append("The Recycle Bin is emptied first, with everything in it now.")
+        if len(forever) < len(selected):
+            lines.append(f"{'Other files' if forever else 'Files'} go to the Recycle Bin and can be restored. "
+                         "Their space is free only after you empty it.")
         return "\n".join(lines)
 
     def _clean_selected(self):
@@ -1067,7 +1115,11 @@ class App(ctk.CTkFrame):
             return
 
         body = self._build_confirmation_body(selected, mode)
-        if not messagebox.askyesno("Confirm Clean", body, parent=self.parent):
+        forever = any(c.get("permanent") for c in selected)
+        if not messagebox.askyesno(
+                "Confirm Clean", body, parent=self.parent,
+                icon="warning" if forever else "question",
+                default="no" if forever else "yes"):
             return
 
         self._start_worker(selected, mode)
@@ -1089,6 +1141,9 @@ class App(ctk.CTkFrame):
         self._log("  [Cancel requested -- will stop after current category]")
 
     def _start_worker(self, selected: list, mode: DeleteMode) -> None:
+        # Empty the bin before anything moves into it, so that what this run
+        # cleans can still be restored.
+        selected = sorted(selected, key=lambda c: c["type"] != "recycle_bin")
         self._cancel_flag.clear()
         self._is_cleaning = True
         self._clean_btn.configure(state="disabled", text="Cleaning...")
@@ -1104,6 +1159,7 @@ class App(ctk.CTkFrame):
 
     def _clean_worker(self, selected: list, mode: DeleteMode):
         session_freed = 0
+        moved = 0  # in the Recycle Bin: still on the disk
         cleaned_count = 0
         remaining: list = []
         for cat in selected:
@@ -1112,10 +1168,15 @@ class App(ctk.CTkFrame):
                 continue
             self._log(f"\n-- {cat['label']} --")
             freed = self._run_category_clean(cat, mode)
-            session_freed += freed
+            to_bin = mode is DeleteMode.TRASH and not cat.get("permanent")
+            if to_bin:
+                moved += freed
+            else:
+                session_freed += freed
             cleaned_count += 1
             if cat["type"] not in _NO_SIZE_TYPES:
-                label = "Would free" if mode is DeleteMode.DRY_RUN else "Freed"
+                label = ("Would clean" if mode is DeleteMode.DRY_RUN
+                         else "Moved to the Recycle Bin" if to_bin else "Freed")
                 self._log(f"  {label}: {format_size(freed)}")
 
         if mode is not DeleteMode.DRY_RUN:
@@ -1125,12 +1186,14 @@ class App(ctk.CTkFrame):
         if remaining:
             self._log(f"Cancelled. Cleaned {cleaned_count}, remaining: {', '.join(remaining)}")
         else:
-            verb = "Would free" if mode is DeleteMode.DRY_RUN else "Freed"
+            verb = "Would clean" if mode is DeleteMode.DRY_RUN else "Freed"
             self._log(f"Done! {verb} {format_size(session_freed)} this run")
+        if moved:
+            self._log(f"{format_size(moved)} is in the Recycle Bin. Empty it to free that space.")
         if mode is not DeleteMode.DRY_RUN:
             self._log(f"   Session total: {format_size(self._total_freed)}")
         self._log(f"{'=' * 45}\n")
-        self.after(0, lambda: self._clean_done(mode))
+        safe_after(self, 0, lambda: self._clean_done(mode))
 
     def _clean_done(self, mode: DeleteMode):
         self._is_cleaning = False
@@ -1151,7 +1214,7 @@ class App(ctk.CTkFrame):
             if cat["admin"] and not self._is_admin:
                 log("  Skipped -- requires Administrator")
                 return 0
-            return _delete_dir_contents(cat["path"], log, mode)
+            return _delete_dir_contents(cat["path"], log, mode, cat.get("keep_recent", False))
 
         if ctype == "recycle_bin":
             size = _query_recycle_bin_size()
@@ -1309,7 +1372,7 @@ class App(ctk.CTkFrame):
             used = vm.used / (1024 ** 3)
             tot  = vm.total / (1024 ** 3)
             pct  = vm.percent
-            color = "#4caf50" if pct < 60 else "#ff9800" if pct < 85 else "#f44336"
+            color = theme.GOOD if pct < 60 else theme.WARN if pct < 85 else theme.BAD
             self._ram_label.configure(
                 text=f"RAM: {used:.1f} GB / {tot:.1f} GB  ({pct:.0f}% used)",
                 text_color=color,
@@ -1367,7 +1430,7 @@ class App(ctk.CTkFrame):
             self._log(f"  {failed} processes denied access (normal)")
         self._log(f"  RAM freed: {format_size(freed)}")
 
-        self.after(0, lambda: self._ram_optimize_done(freed))
+        safe_after(self, 0, lambda: self._ram_optimize_done(freed))
 
     def _ram_optimize_done(self, freed: int):
         self._is_ram_opt = False
@@ -1430,7 +1493,7 @@ class App(ctk.CTkFrame):
         else:
             self._log("  Could not purge standby memory")
 
-        self.after(0, lambda: self._standby_purge_done(freed, success))
+        safe_after(self, 0, lambda: self._standby_purge_done(freed, success))
 
     def _standby_purge_done(self, freed: int, success: bool):
         self._is_ram_opt = False
@@ -1440,7 +1503,7 @@ class App(ctk.CTkFrame):
         elif success:
             self._ram_freed_label.configure(text="Standby list was already small")
         else:
-            self._ram_freed_label.configure(text="Purge failed (see log)", text_color="#f44336")
+            self._ram_freed_label.configure(text="Purge failed (see log)", text_color=theme.BAD)
 
     # ──────────────────────────────────────────
     # Explorer restart
@@ -1532,7 +1595,7 @@ class App(ctk.CTkFrame):
             log.exception("restart_explorer_worker failed")
             self._log(f"  Error: {e}")
 
-        self.after(0, lambda: self._explorer_btn.configure(
+        safe_after(self, 0, lambda: self._explorer_btn.configure(
             state="normal", text="Restart Explorer"))
 
     # ──────────────────────────────────────────
@@ -1627,7 +1690,7 @@ def _run_headless(mode: DeleteMode, selection: List[dict]) -> int:
             if cat["admin"] and not is_admin():
                 _cli_log("  Skipped -- requires Administrator")
                 continue
-            freed = _delete_dir_contents(cat["path"], _cli_log, mode)
+            freed = _delete_dir_contents(cat["path"], _cli_log, mode, cat.get("keep_recent", False))
         elif ctype == "firefox_cache":
             freed = 0
             for p in _resolve_firefox_cache_paths():
@@ -1698,8 +1761,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # No flags -> GUI (preserves Launch.pyw flow).
     if not (args.scan or args.dry_run or args.permanent):
-        ctk.set_appearance_mode("dark")
-        ctk.set_default_color_theme("blue")
+        theme.apply_app_theme()
         root = ctk.CTk()
         root.withdraw()
         run_tool()

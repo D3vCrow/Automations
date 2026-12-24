@@ -64,8 +64,8 @@ def test_format_date_formats_to_minute_resolution():
 # ── get_folder_size ──────────────────────────────────────────────────
 
 def _populate(root: Path) -> tuple[int, int]:
-    """Create 3 files summing to 600 bytes, plus a hidden subdir that must
-    be skipped. Returns (expected_total_size, expected_file_count)."""
+    """Create 4 files summing to 10,599 bytes, one of them in a dot folder,
+    which counts too. Returns (expected_total_size, expected_file_count)."""
     (root / "a.txt").write_bytes(b"a" * 100)
     sub = root / "sub"
     sub.mkdir()
@@ -74,8 +74,8 @@ def _populate(root: Path) -> tuple[int, int]:
 
     hidden = root / ".cache"
     hidden.mkdir()
-    (hidden / "ignored.bin").write_bytes(b"x" * 9999)
-    return (100 + 200 + 300, 3)
+    (hidden / "big.bin").write_bytes(b"x" * 9999)
+    return (100 + 200 + 300 + 9999, 4)
 
 
 def test_get_folder_size_counts_files_and_sums_bytes(tmp_path):
@@ -89,15 +89,15 @@ def test_get_folder_size_counts_files_and_sums_bytes(tmp_path):
     assert atime > 0
 
 
-def test_get_folder_size_skips_hidden_dirs(tmp_path):
-    # Without _populate: only the hidden file under .cache exists.
+def test_get_folder_size_counts_dot_folders(tmp_path):
+    # A folder such as .cache can be the one that fills the drive.
     hidden = tmp_path / ".cache"
     hidden.mkdir()
-    (hidden / "ignored.bin").write_bytes(b"x" * 500)
+    (hidden / "big.bin").write_bytes(b"x" * 500)
 
     total, files, *_ = fsa.get_folder_size(str(tmp_path))
-    assert total == 0
-    assert files == 0
+    assert total == 500
+    assert files == 1
 
 
 def test_get_folder_size_on_empty_dir_returns_zero_ctime(tmp_path):

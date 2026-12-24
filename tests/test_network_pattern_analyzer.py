@@ -15,6 +15,7 @@ Covered:
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -23,6 +24,8 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from tools import network_pattern_analyzer as npa_module  # noqa: E402
+from tools._common.nsm_history import load_exports  # noqa: E402
 from tools.network_pattern_analyzer import NetworkPatternAnalyzer  # noqa: E402
 
 
@@ -104,17 +107,16 @@ def test_analyze_summary_shape_and_counts(npa):
         _inc("2026-04-17 10:00:00", category="DNS_FAIL"),
         _inc("2026-04-17 11:00:00", category="TIMEOUT"),
     ]
-    events = [{"ts": "x"}, {"ts": "y"}]
-    summary = npa._analyze_summary(incidents, events)
+    summary = npa._analyze_summary(incidents)
     assert summary["total_incidents"] == 3
-    assert summary["total_events"] == 2
+    assert summary["days"] == 1
     assert summary["unique_categories"] == 2
     assert summary["date_range"] == "2026-04-17"
 
 
 def test_analyze_summary_treats_missing_category_as_unknown(npa):
     incidents = [{"start_time": "2026-04-17 09:00:00"}]
-    summary = npa._analyze_summary(incidents, [])
+    summary = npa._analyze_summary(incidents)
     assert summary["unique_categories"] == 1  # 'UNKNOWN'
 
 
@@ -215,3 +217,52 @@ def test_analyze_sequential_correlations_detects_sub10min_pairs(npa):
 def test_analyze_sequential_correlations_empty_input(npa):
     assert npa._analyze_sequential_correlations([]) == []
     assert npa._analyze_sequential_correlations([_inc("2026-04-17 09:00:00")]) == []
+
+
+# ---------- Length, folder and files ----------
+
+def test_typical_length_ignores_one_incident_left_open_overnight(npa):
+    incidents = [_inc("2026-04-17 09:00:00", "2026-04-17 09:00:02") for _ in range(4)]
+    incidents.append(_inc("2026-04-17 09:00:00", "2026-04-17 17:00:00"))
+    incidents.append(_inc("2026-04-17 09:00:00"))  # still open: no length yet
+    spread = npa._analyze_length(incidents)
+    assert spread["TIMEOUT"] == {"typical": 2, "longest": 8 * 3600}
+    assert spread["all"]["typical"] == 2
+
+
+def test_length_of_nothing_is_unknown(npa):
+    assert npa._analyze_length([])["all"]["typical"] is None
+    assert npa_module.format_length(None) == "-"
+
+
+@pytest.mark.parametrize("seconds, words", [(2, "2 s"), (90, "2 min"), (5400, "1.5 h")])
+def test_format_length(seconds, words):
+    assert npa_module.format_length(seconds) == words
+
+
+@pytest.mark.parametrize("rough, step", [(0, 1), (3, 5), (12, 20), (938.5, 1000)])
+def test_round_step(rough, step):
+    assert npa_module._round_step(rough) == step
+
+
+def test_folder_follows_the_monitors_setting(tmp_path, monkeypatch):
+    state = tmp_path / "state.json"
+    monkeypatch.setattr(npa_module, "MONITOR_STATE", state)
+    monkeypatch.setattr(npa_module, "get_config", lambda _name, default: default)
+    assert npa_module.export_folder() == Path("exports")
+    state.write_text(json.dumps({"settings": {"export_folder": "D:/net"}}))
+    assert npa_module.export_folder() == Path("D:/net")
+    state.write_text(json.dumps(["damaged"]))
+    assert npa_module.export_folder() == Path("exports")
+
+
+def test_a_damaged_export_is_named_and_the_rest_is_read(tmp_path):
+    good = {"id": 1, "start_time": "2026-04-17 09:00:00", "end_time": "", "category": "DNS"}
+    (tmp_path / "a.json").write_text(json.dumps({"incidents": [good]}))
+    (tmp_path / "b.json").write_text('{"incidents": [')
+    (tmp_path / "c.json").write_text("[1, 2]")
+    unreadable: list = []
+    assert [i["category"] for i in load_exports(tmp_path, unreadable)] == ["DNS"]
+    assert unreadable == ["b.json", "c.json"]
+    with pytest.raises(ValueError):
+        load_exports(tmp_path)

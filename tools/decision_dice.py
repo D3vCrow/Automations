@@ -22,12 +22,15 @@ import time
 import tkinter as tk
 import customtkinter as ctk
 from datetime import datetime
+from tkinter import messagebox
 
+from tools._common import ui_theme as theme
+from tools._common.atomic_io import read_json
 from tools._common.exceptions import narrow_excepts
 from tools._common.logging import get_logger
 
 TOOL_NAME = "Decision Dice"
-TOOL_DESCRIPTION = "Premium weighted RNG dice — custom profiles, 3D animation, decision journal"
+TOOL_DESCRIPTION = "Ask a yes or no question and roll. Keeps a journal of your decisions."
 log = get_logger(__name__)
 
 # ─── Paths ────────────────────────────────────────────────────────────────────
@@ -115,14 +118,7 @@ def build_pool(outcomes):
 # ─── Profile persistence ─────────────────────────────────────────────────────
 
 def load_profiles():
-    if os.path.exists(PROFILES_PATH):
-        try:
-            with open(PROFILES_PATH, "r") as f:
-                return json.load(f)
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-            # Corrupt or unreadable file → fall back to defaults.
-            pass
-    return dict(DEFAULT_PROFILES)
+    return read_json(PROFILES_PATH, default=None) or dict(DEFAULT_PROFILES)
 
 
 @narrow_excepts(OSError, TypeError)
@@ -140,14 +136,9 @@ def save_profiles(profiles):
 # ─── Journal persistence ─────────────────────────────────────────────────────
 
 def load_journal():
-    if os.path.exists(JOURNAL_PATH):
-        try:
-            with open(JOURNAL_PATH, "r") as f:
-                return json.load(f)
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-            # Corrupt or unreadable file → return empty history.
-            pass
-    return []
+    # A damaged file is kept as "decision_journal.json.corrupt", because the
+    # next roll writes a new journal.
+    return read_json(JOURNAL_PATH, default=None) or []
 
 
 @narrow_excepts(OSError, TypeError)
@@ -374,7 +365,7 @@ class Particle:
 def spawn_confetti(cx, cy, color, glow, count=50):
     """Upward burst of colorful squares and circles."""
     particles = []
-    colors = [color, glow, "#ffffff", lerp_color(color, "#ffffff", 0.5)]
+    colors = [color, glow, theme.TEXT, lerp_color(color, theme.TEXT, 0.5)]
     for _ in range(count):
         angle = random.uniform(-math.pi, 0)  # upward hemisphere
         speed = random.uniform(4, 14)
@@ -394,7 +385,7 @@ def spawn_confetti(cx, cy, color, glow, count=50):
 def spawn_rain(cx, cy, color, glow, w, count=60):
     """Gentle falling drops from top."""
     particles = []
-    colors = [color, glow, lerp_color(color, "#333333", 0.6)]
+    colors = [color, glow, lerp_color(color, theme.TEXT_FAINT, 0.6)]
     for _ in range(count):
         p = Particle(
             random.uniform(0, w), random.uniform(-40, -5),
@@ -412,7 +403,7 @@ def spawn_rain(cx, cy, color, glow, w, count=60):
 def spawn_fireworks(cx, cy, color, glow, count=80):
     """Multi-burst firework explosion."""
     particles = []
-    colors = [color, glow, "#ffffff", "#ffd700", "#ff6b6b"]
+    colors = [color, glow, theme.TEXT, "#ffd700", "#ff6b6b"]
     # 3 bursts at slightly different positions
     for burst in range(3):
         bx = cx + random.uniform(-60, 60)
@@ -436,7 +427,7 @@ def spawn_lightning(cx, cy, color, glow, h, count=30):
     """Jagged bolts from top + scattered sparks."""
     particles = []
     # Spark particles
-    colors = [color, glow, "#ffffff", "#cc88ff"]
+    colors = [color, glow, theme.TEXT, "#cc88ff"]
     for _ in range(count):
         angle = random.uniform(0, 2 * math.pi)
         speed = random.uniform(1, 6)
@@ -480,6 +471,9 @@ class App(ctk.CTkFrame):
         self.journal = load_journal()
         self.outcomes = [dict(o) for o in DEFAULT_OUTCOMES]
         self.current_profile = "Standard (45/45/5/5)"
+        if self.current_profile not in self.profiles:
+            self.current_profile = next(iter(self.profiles))
+        self._use_weights(self.current_profile)
         self.sound_enabled = True
 
         self._build_ui()
@@ -512,17 +506,17 @@ class App(ctk.CTkFrame):
         top = ctk.CTkFrame(self, fg_color="transparent")
         top.pack(fill="x", padx=20, pady=(12, 0))
 
-        ctk.CTkLabel(top, text="PROFILE", font=("Segoe UI", 9, "bold"),
-                     text_color="#666666").pack(side="left", padx=(0, 6))
+        ctk.CTkLabel(top, text="PROFILE", font=("Segoe UI", 11, "bold"),
+                     text_color=theme.TEXT_FAINT).pack(side="left", padx=(0, 6))
 
         self.profile_var = tk.StringVar(value=self.current_profile)
         self.profile_menu = ctk.CTkOptionMenu(
             top, variable=self.profile_var,
             values=list(self.profiles.keys()),
             command=self._on_profile_change,
-            width=180, height=28, font=("Segoe UI", 10),
-            fg_color="#1e1e1e", button_color="#333333",
-            button_hover_color="#444444"
+            width=180, height=28, font=("Segoe UI", 12),
+            fg_color=theme.SURFACE, button_color=theme.CONTROL,
+            button_hover_color=theme.CONTROL_HOVER
         )
         self.profile_menu.pack(side="left")
 
@@ -532,20 +526,20 @@ class App(ctk.CTkFrame):
 
         self.sound_btn = ctk.CTkButton(
             btn_frame, text="🔊", width=32, height=28, corner_radius=6,
-            fg_color="#1e1e1e", hover_color="#333333",
+            fg_color=theme.SURFACE, hover_color=theme.CONTROL_HOVER,
             command=self._toggle_sound, font=("Segoe UI", 13)
         )
         self.sound_btn.pack(side="left", padx=2)
 
         ctk.CTkButton(
             btn_frame, text="⚙", width=32, height=28, corner_radius=6,
-            fg_color="#1e1e1e", hover_color="#333333",
+            fg_color=theme.SURFACE, hover_color=theme.CONTROL_HOVER,
             command=self._open_profile_editor, font=("Segoe UI", 13)
         ).pack(side="left", padx=2)
 
         ctk.CTkButton(
             btn_frame, text="📖", width=32, height=28, corner_radius=6,
-            fg_color="#1e1e1e", hover_color="#333333",
+            fg_color=theme.SURFACE, hover_color=theme.CONTROL_HOVER,
             command=self._open_journal, font=("Segoe UI", 13)
         ).pack(side="left", padx=2)
 
@@ -553,8 +547,8 @@ class App(ctk.CTkFrame):
         q_frame = ctk.CTkFrame(self, fg_color="transparent")
         q_frame.pack(fill="x", padx=20, pady=(10, 4))
 
-        ctk.CTkLabel(q_frame, text="YOUR QUESTION", font=("Segoe UI", 10, "bold"),
-                     text_color="#888888").pack(anchor="w")
+        ctk.CTkLabel(q_frame, text="YOUR QUESTION", font=("Segoe UI", 12, "bold"),
+                     text_color=theme.TEXT_FAINT).pack(anchor="w")
 
         self.question_var = tk.StringVar(value="")
         self.question_entry = ctk.CTkEntry(
@@ -566,10 +560,10 @@ class App(ctk.CTkFrame):
         self.question_entry.bind("<Return>", lambda _e: self._roll())
 
         # ─── Canvas (dice area) ───
-        self.canvas_frame = ctk.CTkFrame(self, fg_color="#111111", corner_radius=16)
+        self.canvas_frame = ctk.CTkFrame(self, fg_color=theme.INSET, corner_radius=16)
         self.canvas_frame.pack(fill="both", expand=True, padx=20, pady=10)
 
-        self.canvas = tk.Canvas(self.canvas_frame, bg="#111111", highlightthickness=0)
+        self.canvas = tk.Canvas(self.canvas_frame, bg=theme.INSET, highlightthickness=0)
         self.canvas.pack(fill="both", expand=True, padx=4, pady=4)
 
         self.dice = Dice3D(self.canvas)
@@ -579,19 +573,19 @@ class App(ctk.CTkFrame):
         self.dice.face_emoji = "🎲"
 
         # ─── Probability bar ───
-        self.prob_canvas = tk.Canvas(self, bg="#1a1a1a", height=24, highlightthickness=0)
+        self.prob_canvas = tk.Canvas(self, bg=theme.INSET, height=24, highlightthickness=0)
         self.prob_canvas.pack(fill="x", padx=20, pady=(0, 4))
         self.after(100, self._draw_prob_bar)
 
         # ─── Result label ───
         self.result_label = ctk.CTkLabel(
             self, text="Roll the dice!", font=("Segoe UI", 24, "bold"),
-            text_color="#888888"
+            text_color=theme.TEXT_FAINT
         )
         self.result_label.pack(pady=(2, 0))
 
         self.streak_label = ctk.CTkLabel(
-            self, text="", font=("Segoe UI", 10), text_color="#555555"
+            self, text="", font=("Segoe UI", 12), text_color=theme.TEXT_FAINT
         )
         self.streak_label.pack(pady=(0, 4))
 
@@ -607,8 +601,8 @@ class App(ctk.CTkFrame):
         hist_frame = ctk.CTkFrame(self, fg_color="transparent")
         hist_frame.pack(fill="x", padx=20, pady=(0, 12))
 
-        ctk.CTkLabel(hist_frame, text="RECENT", font=("Segoe UI", 9, "bold"),
-                     text_color="#555555").pack(anchor="w")
+        ctk.CTkLabel(hist_frame, text="RECENT", font=("Segoe UI", 11, "bold"),
+                     text_color=theme.TEXT_FAINT).pack(anchor="w")
 
         self.history_frame = ctk.CTkFrame(hist_frame, fg_color="transparent", height=36)
         self.history_frame.pack(fill="x", pady=(2, 0))
@@ -646,12 +640,14 @@ class App(ctk.CTkFrame):
 
     # ─── Profile management ───────────────────────────────────────────────────
 
+    def _use_weights(self, name):
+        """Roll with the saved weights of profile *name*."""
+        for outcome, weight in zip(self.outcomes, self.profiles[name]):
+            outcome["weight"] = weight
+
     def _on_profile_change(self, name):
         if name in self.profiles:
-            weights = self.profiles[name]
-            for i, w in enumerate(weights):
-                if i < len(self.outcomes):
-                    self.outcomes[i]["weight"] = w
+            self._use_weights(name)
             self.current_profile = name
             self._draw_prob_bar()
 
@@ -664,25 +660,25 @@ class App(ctk.CTkFrame):
         win.title("Profile Editor")
         win.geometry("400x480")
         win.resizable(False, False)
-        win.transient(self.parent)
+        theme.attach_popup(win, self.parent)
         win.grab_set()
 
         ctk.CTkLabel(win, text="Edit Dice Weights",
                      font=("Segoe UI", 16, "bold")).pack(pady=(16, 4))
         ctk.CTkLabel(win, text="Adjust the probability for each outcome. Total must be 100%.",
-                     font=("Segoe UI", 10), text_color="#888888").pack(pady=(0, 12))
+                     font=("Segoe UI", 12), text_color=theme.TEXT_FAINT).pack(pady=(0, 12))
 
         sliders = []
         slider_frame = ctk.CTkFrame(win)
         slider_frame.pack(fill="x", padx=20, pady=4)
 
         total_label = ctk.CTkLabel(win, text="Total: 100%",
-                                   font=("Segoe UI", 12, "bold"), text_color="#22c55e")
+                                   font=("Segoe UI", 12, "bold"), text_color=theme.GOOD)
         total_label.pack(pady=(8, 4))
 
         def on_slider_change(_=None):
             total = sum(int(sv.get()) for sv, _ in sliders)
-            color = "#22c55e" if total == 100 else "#ef4444"
+            color = theme.GOOD if total == 100 else theme.BAD
             total_label.configure(text=f"Total: {total}%", text_color=color)
 
         for i, o in enumerate(self.outcomes):
@@ -690,13 +686,13 @@ class App(ctk.CTkFrame):
             row.pack(fill="x", pady=6)
 
             ctk.CTkLabel(row, text=f'{o["emoji"]} {o["label"]}',
-                         font=("Segoe UI", 11, "bold"),
+                         font=("Segoe UI", 12, "bold"),
                          text_color=o["color"], width=140, anchor="w").pack(side="left")
 
             sv = tk.IntVar(value=o["weight"])
             val_lbl = ctk.CTkLabel(row, text=f'{o["weight"]}%',
-                                   font=("Segoe UI", 11, "bold"),
-                                   text_color="#cccccc", width=45)
+                                   font=("Segoe UI", 12, "bold"),
+                                   text_color=theme.TEXT, width=45)
             val_lbl.pack(side="right", padx=(4, 0))
 
             def make_cmd(var, lbl):
@@ -719,17 +715,17 @@ class App(ctk.CTkFrame):
         # Profile name
         name_frame = ctk.CTkFrame(win, fg_color="transparent")
         name_frame.pack(fill="x", padx=20, pady=(8, 4))
-        ctk.CTkLabel(name_frame, text="Save as:", font=("Segoe UI", 10),
-                     text_color="#888888").pack(side="left")
+        ctk.CTkLabel(name_frame, text="Save as:", font=("Segoe UI", 12),
+                     text_color=theme.TEXT_FAINT).pack(side="left")
         name_var = tk.StringVar(value=self.current_profile)
         ctk.CTkEntry(name_frame, textvariable=name_var, width=200,
-                     height=28, font=("Segoe UI", 10)).pack(side="left", padx=8)
+                     height=28, font=("Segoe UI", 12)).pack(side="left", padx=8)
 
         def apply_weights():
             total = sum(int(sv.get()) for sv, _ in sliders)
             if total != 100:
                 total_label.configure(text=f"Total: {total}% (must be 100!)",
-                                     text_color="#ef4444")
+                                     text_color=theme.BAD)
                 return
             weights = [int(sv.get()) for sv, _ in sliders]
             for i, w in enumerate(weights):
@@ -747,10 +743,10 @@ class App(ctk.CTkFrame):
         btn_row = ctk.CTkFrame(win, fg_color="transparent")
         btn_row.pack(fill="x", padx=20, pady=(8, 16))
         ctk.CTkButton(btn_row, text="Apply & Save", command=apply_weights,
-                      fg_color="#22c55e", hover_color="#16a34a",
+                      fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER,
                       height=36, font=("Segoe UI", 12, "bold")).pack(side="right", padx=4)
         ctk.CTkButton(btn_row, text="Cancel", command=win.destroy,
-                      fg_color="#333333", hover_color="#444444",
+                      fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
                       height=36, font=("Segoe UI", 12)).pack(side="right", padx=4)
 
     def _open_journal(self):
@@ -758,7 +754,7 @@ class App(ctk.CTkFrame):
         win.title("Decision Journal")
         win.geometry("520x500")
         win.resizable(True, True)
-        win.transient(self.parent)
+        theme.attach_popup(win, self.parent)
 
         ctk.CTkLabel(win, text="Decision Journal",
                      font=("Segoe UI", 16, "bold")).pack(pady=(16, 4))
@@ -772,14 +768,14 @@ class App(ctk.CTkFrame):
                 counts[lbl] = counts.get(lbl, 0) + 1
             stats = " · ".join(f'{k}: {v}' for k, v in sorted(counts.items()))
             ctk.CTkLabel(win, text=f"{total} decisions — {stats}",
-                         font=("Segoe UI", 10), text_color="#888888").pack(pady=(0, 8))
+                         font=("Segoe UI", 12), text_color=theme.TEXT_FAINT).pack(pady=(0, 8))
 
         # Scrollable list
         scroll = ctk.CTkScrollableFrame(win)
         scroll.pack(fill="both", expand=True, padx=16, pady=(0, 8))
 
         for entry in reversed(self.journal[-100:]):
-            row = ctk.CTkFrame(scroll, fg_color="#1a1a1a", corner_radius=8)
+            row = ctk.CTkFrame(scroll, fg_color=theme.INSET, corner_radius=8)
             row.pack(fill="x", pady=2)
 
             outcome_label = entry.get("outcome", "?")
@@ -790,36 +786,41 @@ class App(ctk.CTkFrame):
                     oc = o
                     break
 
-            color = oc["color"] if oc else "#888888"
+            color = oc["color"] if oc else theme.TEXT_FAINT
             emoji = oc["emoji"] if oc else "?"
 
             ctk.CTkLabel(row, text=f'  {emoji} {outcome_label}',
-                         font=("Segoe UI", 11, "bold"),
+                         font=("Segoe UI", 12, "bold"),
                          text_color=color, width=160, anchor="w").pack(side="left", padx=4, pady=4)
 
             q = entry.get("question", "—")
-            ctk.CTkLabel(row, text=q[:50], font=("Segoe UI", 10),
-                         text_color="#aaaaaa", anchor="w").pack(side="left", fill="x", expand=True, padx=4)
+            ctk.CTkLabel(row, text=q[:50], font=("Segoe UI", 12),
+                         text_color=theme.TEXT_MUTED, anchor="w").pack(side="left", fill="x", expand=True, padx=4)
 
             ts = entry.get("time", "")
-            ctk.CTkLabel(row, text=ts[:16], font=("Segoe UI", 9),
-                         text_color="#555555").pack(side="right", padx=8, pady=4)
+            ctk.CTkLabel(row, text=ts[:16], font=("Segoe UI", 11),
+                         text_color=theme.TEXT_FAINT).pack(side="right", padx=8, pady=4)
 
         # Clear button
         btn_row = ctk.CTkFrame(win, fg_color="transparent")
         btn_row.pack(fill="x", padx=16, pady=(0, 12))
 
         def clear_journal():
+            if not self.journal or not messagebox.askyesno(
+                    "Clear Journal",
+                    f"Delete all {len(self.journal)} decisions?\n\nThis cannot be undone.",
+                    parent=win, icon="warning", default="no"):
+                return
             self.journal.clear()
             save_journal(self.journal)
             win.destroy()
 
         ctk.CTkButton(btn_row, text="Clear Journal", command=clear_journal,
-                      fg_color="#333333", hover_color="#444444",
-                      height=32, font=("Segoe UI", 10)).pack(side="left")
+                      fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
+                      height=32, font=("Segoe UI", 12)).pack(side="left")
         ctk.CTkButton(btn_row, text="Close", command=win.destroy,
-                      fg_color="#333333", hover_color="#444444",
-                      height=32, font=("Segoe UI", 10)).pack(side="right")
+                      fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
+                      height=32, font=("Segoe UI", 12)).pack(side="right")
 
     # ─── Canvas resize ────────────────────────────────────────────────────────
 
@@ -842,7 +843,7 @@ class App(ctk.CTkFrame):
         self.lightning_bolts.clear()
 
         self.roll_btn.configure(state="disabled", fg_color="#1e3a5f", text="Rolling...")
-        self.result_label.configure(text="...", text_color="#888888")
+        self.result_label.configure(text="...", text_color=theme.TEXT_FAINT)
         self.streak_label.configure(text="")
 
         if self.sound_enabled:
@@ -1032,7 +1033,7 @@ class App(ctk.CTkFrame):
             self.result_label.configure(text_color=color)
             return
         self.result_label.configure(
-            text_color="white" if step % 2 == 0 else color
+            text_color=theme.TEXT if step % 2 == 0 else color
         )
         self.after(100, lambda: self._pulse_label(color, step + 1))
 
@@ -1099,7 +1100,7 @@ class App(ctk.CTkFrame):
 
             q_short = entry["question"][:14] + ("…" if len(entry["question"]) > 14 else "")
             lbl_text = f' {o["emoji"]} {q_short} '
-            ctk.CTkLabel(chip, text=lbl_text, font=("Segoe UI", 9),
+            ctk.CTkLabel(chip, text=lbl_text, font=("Segoe UI", 11),
                          text_color=o["color"]).pack(padx=4, pady=2)
 
     # ─── Cleanup ──────────────────────────────────────────────────────────────
@@ -1123,13 +1124,11 @@ def run_tool():
             root.mainloop()
     except Exception as e:  # noqa: BLE001 - boundary: surface any startup fault to UI
         log.exception("Decision Dice startup failed")
-        from tkinter import messagebox
         messagebox.showerror("Decision Dice", f"Startup error:\n{e}")
 
 
 if __name__ == "__main__":
-    ctk.set_appearance_mode("Dark")
-    ctk.set_default_color_theme("blue")
+    theme.apply_app_theme()
     root = ctk.CTk()
     root.title("Decision Dice")
     root.geometry("560x740")

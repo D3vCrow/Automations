@@ -5,7 +5,8 @@ Covers the subprocess-free helpers:
     * _guess_ratio: common aspect-ratio detection + h=0 guard + custom fallback.
     * _gpu_key_from_label / _codec_key_from_label / _chroma_depth_keys.
     * _pix_fmt: chroma × depth × GPU dispatch incl. NVENC 444+10-bit quirk.
-    * _check_compat_warning: AMD AMF 4:4:4 unsupported table.
+    * _probe_hardware / _can_encode: only modes that work are offered.
+    * _run_conversion, _free_name, _time_left: the Convert tab.
     * _build_video_codec_args: encoder selection + preset + pix-fmt tail.
 
 Skipped here (need subprocess/FFmpeg mocking — out of scope for B4 smoke):
@@ -14,9 +15,11 @@ Skipped here (need subprocess/FFmpeg mocking — out of scope for B4 smoke):
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 
+import psutil
 import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -146,17 +149,83 @@ def test_pix_fmt_unknown_combo_falls_back_to_yuv420p():
     assert fs._pix_fmt("4:2:0", "12-bit", "nvidia") == "yuv420p"
 
 
-# ── _check_compat_warning ────────────────────────────────────────────
+# ── What this PC can encode ─────────────────────────────────────────
 
-def test_check_compat_warning_amd_amf_444_rejected():
-    warn = fs._check_compat_warning("amd", "h264", "4:4:4", "8-bit")
-    assert warn is not None
-    assert "4:4:4" in warn
+def test_can_encode_with_and_without_details():
+    modes = {("nvidia", "h265", "444", "10"), ("cpu", "h264", "422", "8")}
+    assert fs._can_encode(modes, "nvidia", "h265")
+    assert fs._can_encode(modes, "nvidia", "h265", "444", "10")
+    assert not fs._can_encode(modes, "nvidia", "h265", "420")
+    assert not fs._can_encode(modes, "nvidia", "av1")
 
 
-def test_check_compat_warning_known_supported_returns_none():
-    assert fs._check_compat_warning("nvidia", "h264", "4:2:0", "8-bit") is None
-    assert fs._check_compat_warning("cpu", "h265", "4:4:4", "10-bit") is None
+def _fake_ffmpeg(monkeypatch, listed, works):
+    """Pretend FFmpeg lists *listed* and that only the *works* pairs encode."""
+    monkeypatch.setattr(fs.subprocess, "run", lambda *_a, **_k: type(
+        "Done", (), {"stdout": " ".join(listed), "stderr": ""})())
+    tried = []
+
+    def test_encoder(encoder, fmt="yuv420p"):
+        tried.append((encoder, fmt))
+        return (encoder, fmt) in works
+
+    monkeypatch.setattr(fs, "_test_encoder", test_encoder)
+    return tried
+
+
+def test_probe_offers_only_what_works(monkeypatch):
+    tried = _fake_ffmpeg(
+        monkeypatch, ["h264_nvenc", "hevc_nvenc", "av1_nvenc", "h264_amf", "libx264"],
+        {("h264_nvenc", "yuv420p"), ("hevc_nvenc", "yuv420p"), ("hevc_nvenc", "p010le"),
+         ("libx264", "yuv420p"), ("libx264", "yuv422p")})
+    options, keys, modes, best = fs._probe_hardware()
+    assert best == "nvidia" and list(keys.values()) == ["nvidia", "cpu"]
+    assert "H.264 + H.265" in options[0] and "AV1" not in options[0]
+    assert ("nvidia", "h265", "420", "10") in modes and ("cpu", "h264", "422", "8") in modes
+    assert not any(codec == "av1" for _gpu, codec, _c, _d in modes)
+    # No AMD card here: one try is enough.
+    assert [e for e, _f in tried].count("h264_amf") == 1
+
+
+def test_probe_without_ffmpeg_still_gives_a_choice(monkeypatch):
+    _fake_ffmpeg(monkeypatch, [], set())
+    options, keys, modes, best = fs._probe_hardware()
+    assert len(options) == 1 and best == "cpu" and modes == set()
+
+
+# ---------- Convert ----------
+
+def test_every_format_has_a_codec_that_fits():
+    assert fs.FORMAT_CODECS["webm"] == ("libvpx-vp9",)
+    assert "libvpx-vp9" not in fs.FORMAT_CODECS["mov"]
+
+
+def test_free_name_never_overwrites(tmp_path):
+    target = tmp_path / "clip_web.mp4"
+    assert fs._free_name(str(target)) == str(target)
+    target.write_text("x")
+    (tmp_path / "clip_web (2).mp4").write_text("x")
+    assert Path(fs._free_name(str(target))).name == "clip_web (3).mp4"
+
+
+@pytest.mark.parametrize("fraction, elapsed, words", [
+    (0.0, 10, ""), (0.5, 1, ""), (0.5, 30, "about 30 s left"), (0.1, 60, "about 9 min left")])
+def test_time_left(fraction, elapsed, words):
+    assert fs._time_left(fraction, elapsed) == words
+
+
+def test_run_conversion_reads_progress_and_the_last_lines(monkeypatch):
+    script = ("import sys\n"
+              "print('  Duration: 00:00:10.00, start: 0.0')\n"
+              "print('out_time_us=N/A')\nprint('out_time_us=2500000')\nprint('speed=1.2x')\n"
+              "print('out_time_us=12000000')\nprint('Something went wrong')\nsys.exit(3)")
+    real = subprocess.Popen
+    monkeypatch.setattr(fs.subprocess, "Popen",
+                        lambda _cmd, **kw: real([sys.executable, "-c", script], **kw))
+    seen, started = [], []
+    code, output = fs._run_conversion(["ffmpeg"], started.append, seen.append)
+    assert code == 3 and seen == [0.25, 1.0] and len(started) == 1
+    assert output.splitlines()[-1] == "Something went wrong" and "speed" not in output
 
 
 # ── _build_video_codec_args ──────────────────────────────────────────
@@ -236,3 +305,85 @@ def test_build_unknown_gpu_falls_back_to_cpu_encoder():
     # current implementation), but the encoder lookup returns libx264.
     assert args[1] == "libx264"
     assert args[-2:] == ["-pix_fmt", "yuv420p"]
+
+
+# ---------- microphone list ----------
+
+NEW_LISTING = '''[in#0 @ 1] "OBS Virtual Camera" (video)
+[in#0 @ 1]   Alternative name "@device_sw_{860BB310}"
+[in#0 @ 1] "Microphone (2- High Definition Audio Device)" (audio)
+[in#0 @ 1]   Alternative name "@device_cm_{33D9A762}"
+[in#0 @ 1] "Capture Card" (audio, video)
+Error opening input file dummy.
+'''
+
+OLD_LISTING = '''[dshow @ 1] DirectShow video devices (some may be both video and audio devices)
+[dshow @ 1]  "Integrated Camera"
+[dshow @ 1] DirectShow audio devices
+[dshow @ 1]  "Microphone (Realtek Audio)"
+[dshow @ 1]     Alternative name "@device_cm_{33D9A762}"
+'''
+
+
+def test_audio_devices_from_current_ffmpeg():
+    assert fs._parse_audio_devices(NEW_LISTING) == [
+        "Microphone (2- High Definition Audio Device)", "Capture Card"]
+
+
+def test_audio_devices_from_older_ffmpeg():
+    assert fs._parse_audio_devices(OLD_LISTING) == ["Microphone (Realtek Audio)"]
+
+
+def test_no_audio_devices():
+    assert fs._parse_audio_devices("Error opening input file dummy.") == []
+
+
+# ---------- what really happened to a recording ----------
+
+def _child(code: str) -> subprocess.Popen:
+    return subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE)
+
+
+def test_finish_recording_good_file(tmp_path):
+    out = tmp_path / "v.mp4"
+    out.write_bytes(b"video")
+    proc = _child("import sys; assert sys.stdin.read(1) == 'q'")
+    assert fs._finish_recording(proc, str(out)) == (True, "")
+
+
+def test_finish_recording_reports_an_error_code(tmp_path):
+    out = tmp_path / "v.mp4"
+    out.write_bytes(b"video")
+    ok, problem = fs._finish_recording(_child("raise SystemExit(3)"), str(out))
+    assert not ok and "code 3" in problem
+
+
+def test_finish_recording_reports_an_empty_file(tmp_path):
+    ok, problem = fs._finish_recording(_child("pass"), str(tmp_path / "missing.mp4"))
+    assert not ok and "no video" in problem
+
+
+def test_finish_recording_stops_a_stuck_ffmpeg(tmp_path):
+    proc = _child("import time; time.sleep(60)")
+    ok, problem = fs._finish_recording(proc, str(tmp_path / "v.mp4"), timeout=0.5)
+    assert not ok and "did not finish in time" in problem
+    assert proc.poll() is not None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows job objects")
+def test_helper_program_ends_with_the_app_that_started_it():
+    """Kill a parent the hard way; its tied child must be gone too."""
+    parent = subprocess.Popen(
+        [sys.executable, "-c",
+         "import subprocess, sys, time\n"
+         "from tools._common.child_job import end_with_this_app\n"
+         "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+         "print(p.pid, end_with_this_app(p), flush=True)\n"
+         "time.sleep(60)\n"],
+        cwd=PROJECT_ROOT, stdout=subprocess.PIPE, text=True)
+    pid, tied = parent.stdout.readline().split()
+    assert tied == "True"
+    child = psutil.Process(int(pid))
+    parent.kill()
+    parent.wait()
+    child.wait(timeout=5)

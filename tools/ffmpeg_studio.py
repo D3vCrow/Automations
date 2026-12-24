@@ -15,14 +15,19 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext
 
 import customtkinter as ctk
 
+from tools._common import ui_theme as theme
+from tools._common.child_job import end_with_this_app
 from tools._common.config import get_path
 from tools._common.exceptions import narrow_excepts
 from tools._common.logging import get_logger
+from tools._common.threadsafe import safe_after
 
 class OutputDirError(ValueError):
     """Raised when an output directory fails containment validation."""
@@ -75,7 +80,7 @@ def _validate_output_dir(raw, allowed_bases=None):
 
 
 TOOL_NAME = "FFmpeg Studio"
-TOOL_DESC = "Record gameplay and convert videos using FFmpeg"
+TOOL_DESCRIPTION = "Record your screen, take screenshots and convert videos."
 log = get_logger(__name__)
 
 # ── Presets ───────────────────────────────────────────────────────────────────
@@ -158,33 +163,6 @@ PIX_FMT_MAP = {
     ("444", "10"): ("yuv444p10le", "yuv444p16le", "p010le", "yuv444p10le"),
 }
 
-# Combinations that are known to be unsupported and will silently fail
-# (gpu_key, codec_key, chroma, depth): user-friendly warning
-_UNSUPPORTED = {
-    # AMD AMF: no 4:4:4 for any codec
-    ("amd", "h264", "444", "8"):  "AMD AMF H.264 does not support 4:4:4. Switch to 4:2:0.",
-    ("amd", "h264", "444", "10"): "AMD AMF H.264 does not support 4:4:4. Switch to 4:2:0.",
-    ("amd", "h265", "444", "8"):  "AMD AMF H.265 does not support 4:4:4. Switch to 4:2:0.",
-    ("amd", "h265", "444", "10"): "AMD AMF H.265 does not support 4:4:4. Switch to 4:2:0.",
-    ("amd", "av1",  "444", "8"):  "AMD AMF AV1 does not support 4:4:4. Switch to 4:2:0.",
-    ("amd", "av1",  "444", "10"): "AMD AMF AV1 does not support 4:4:4. Switch to 4:2:0.",
-}
-
-# Combinations that are FATAL (will always produce a 0-byte file) and must be
-# auto-fixed before recording. Value = (fix description, var_name, new_value)
-# These are never offered a "try anyway" option.
-_FATAL_CONFLICTS = {
-    # H.264 GPU encoders (all vendors) only support 8-bit.
-    # 10-bit with H.264 requires the CPU encoder (libx264).
-    ("nvidia", "h264", "420", "10"): "H.264 NVENC does not support 10-bit. Switched to 8-bit automatically.\nTo use 10-bit, select H.265 or CPU encoder.",
-    ("nvidia", "h264", "422", "10"): "H.264 NVENC does not support 10-bit. Switched to 8-bit automatically.\nTo use 10-bit, select H.265 or CPU encoder.",
-    ("nvidia", "h264", "444", "10"): "H.264 NVENC does not support 10-bit. Switched to 8-bit automatically.\nTo use 10-bit, select H.265 or CPU encoder.",
-    ("amd",    "h264", "420", "10"): "H.264 AMF does not support 10-bit. Switched to 8-bit automatically.\nTo use 10-bit, select H.265 or CPU encoder.",
-    ("amd",    "h264", "422", "10"): "H.264 AMF does not support 10-bit. Switched to 8-bit automatically.\nTo use 10-bit, select H.265 or CPU encoder.",
-    ("intel",  "h264", "420", "10"): "H.264 QSV does not support 10-bit. Switched to 8-bit automatically.\nTo use 10-bit, select H.265 or CPU encoder.",
-    ("intel",  "h264", "422", "10"): "H.264 QSV does not support 10-bit. Switched to 8-bit automatically.\nTo use 10-bit, select H.265 or CPU encoder.",
-}
-
 CRF_LABELS = [
     (0,  10, "Near-Lossless  (huge files)"),
     (11, 18, "Excellent"),
@@ -246,14 +224,24 @@ def _test_encoder(encoder_name, pix_fmt="yuv420p"):
         capture_output=True, timeout=10,
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
-    return r.returncode == 0
+    # FFmpeg may quietly take another pixel format; that mode does not work then.
+    return r.returncode == 0 and b"auto-selecting format" not in r.stderr
+
+GPU_NAMES = {
+    "nvidia": "NVIDIA GPU  (NVENC)",
+    "amd":    "AMD GPU  (AMF)",
+    "intel":  "Intel GPU  (QSV)",
+    "cpu":    "CPU  (software)",
+}
+CODEC_NAMES = {"h264": "H.264", "h265": "H.265", "av1": "AV1"}
 
 def _probe_hardware():
-    """
-    Test every encoder that FFmpeg lists and return:
+    """Try out every encoder and mode on this PC.
+
+    Returns:
       gpu_options  – ordered list of label strings for the dropdown
       gpu_label_to_key – maps label → gpu_key ("nvidia"/"amd"/"intel"/"cpu")
-      hevc_ok      – set of gpu_keys whose H.265 encoder actually works
+      modes        – set of (gpu_key, codec_key, chroma, depth) that really work
       best_gpu_key – gpu_key of the first working GPU encoder (or "cpu")
     """
     try:
@@ -263,54 +251,38 @@ def _probe_hardware():
     except (OSError, subprocess.SubprocessError):
         listed = ""
 
-    gpu_options      = []
-    gpu_label_to_key = {}
-    hevc_ok          = set()
-    best_gpu_key     = "cpu"
+    def works(mode):
+        gpu, codec, chroma, depth = mode
+        encoder = ENCODER_MAP[codec][gpu]
+        if encoder not in listed or (gpu == "amd" and chroma != "420"):
+            return False  # AMF turns 4:2:2 and 4:4:4 into 4:2:0 without a word
+        return _test_encoder(encoder, _pix_fmt_for(chroma, depth, gpu))
 
-    # NVIDIA
-    if "h264_nvenc" in listed and _test_encoder("h264_nvenc"):
-        h265_works = "hevc_nvenc" in listed and _test_encoder("hevc_nvenc")
-        if h265_works:
-            hevc_ok.add("nvidia")
-            label = "NVIDIA GPU  (NVENC)  — H.264 + H.265"
-        else:
-            label = "NVIDIA GPU  (NVENC)  — H.264 only  ⚠ update driver for H.265"
+    modes = set()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        def keep_working(candidates):
+            modes.update(m for m, ok in zip(candidates, pool.map(works, candidates)) if ok)
+
+        # A card that cannot do plain H.264 is not in this PC; skip its other modes.
+        keep_working([(gpu, "h264", "420", "8") for gpu in GPU_NAMES])
+        present = [gpu for gpu in GPU_NAMES if (gpu, "h264", "420", "8") in modes]
+        keep_working([(gpu, codec, chroma, depth) for gpu in present for codec in ENCODER_MAP
+                      for chroma, depth in PIX_FMT_MAP if (gpu, codec, chroma, depth) not in modes])
+
+    gpu_options, gpu_label_to_key = [], {}
+    for gpu in present or ["cpu"]:
+        codecs = [name for codec, name in CODEC_NAMES.items() if _can_encode(modes, gpu, codec)]
+        label = f"{GPU_NAMES[gpu]}  — {' + '.join(codecs) or 'not tested'}"
+        if gpu == "nvidia" and "H.265" not in codecs:
+            label += "  ⚠ update driver for H.265"
         gpu_options.append(label)
-        gpu_label_to_key[label] = "nvidia"
-        if best_gpu_key == "cpu":
-            best_gpu_key = "nvidia"
+        gpu_label_to_key[label] = gpu
+    return gpu_options, gpu_label_to_key, modes, gpu_label_to_key[gpu_options[0]]
 
-    # AMD
-    if "h264_amf" in listed and _test_encoder("h264_amf"):
-        h265_works = "hevc_amf" in listed and _test_encoder("hevc_amf")
-        if h265_works:
-            hevc_ok.add("amd")
-            label = "AMD GPU  (AMF)  — H.264 + H.265"
-        else:
-            label = "AMD GPU  (AMF)  — H.264 only"
-        gpu_options.append(label)
-        gpu_label_to_key[label] = "amd"
-        if best_gpu_key == "cpu":
-            best_gpu_key = "amd"
-
-    # Intel
-    if "h264_qsv" in listed and _test_encoder("h264_qsv"):
-        h265_works = "hevc_qsv" in listed and _test_encoder("hevc_qsv")
-        if h265_works:
-            hevc_ok.add("intel")
-        label = "Intel GPU  (QSV)"
-        gpu_options.append(label)
-        gpu_label_to_key[label] = "intel"
-        if best_gpu_key == "cpu":
-            best_gpu_key = "intel"
-
-    cpu_label = "CPU  (software)  — most compatible"
-    hevc_ok.add("cpu")          # libx265 always works if listed
-    gpu_options.append(cpu_label)
-    gpu_label_to_key[cpu_label] = "cpu"
-
-    return gpu_options, gpu_label_to_key, hevc_ok, best_gpu_key
+def _can_encode(modes, gpu, codec, chroma=None, depth=None):
+    """True when a tested mode fits; leave *chroma* or *depth* out for "any"."""
+    return any(m[0] == gpu and m[1] == codec and chroma in (None, m[2]) and depth in (None, m[3])
+               for m in modes)
 
 @narrow_excepts(OSError, subprocess.SubprocessError, default=[])
 def _detect_audio_devices():
@@ -321,21 +293,63 @@ def _detect_audio_devices():
     """
     r = subprocess.run(
         ["ffmpeg", "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
-        capture_output=True, text=True,
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
-    devices, in_audio = [], False
-    for line in r.stderr.splitlines():
+    return _parse_audio_devices(r.stderr)
+
+def _parse_audio_devices(listing):
+    """Return the audio input names from ``ffmpeg -list_devices`` output.
+
+    Today's FFmpeg marks each device with its kind: ``"Microphone" (audio)``.
+    Older versions printed a header above the audio devices instead.
+    """
+    devices, under_audio_header = [], False
+    for line in listing.splitlines():
         if "DirectShow audio devices" in line:
-            in_audio = True
+            under_audio_header = True
             continue
         if "DirectShow video devices" in line:
-            in_audio = False
-        if in_audio:
-            m = re.search(r'"([^"]+)"', line)
-            if m and "Alternative name" not in line:
-                devices.append(m.group(1))
-    return devices or []
+            under_audio_header = False
+            continue
+        m = re.search(r'"([^"]+)"(.*)$', line)
+        if not m or "Alternative name" in line:
+            continue
+        name, kind = m.group(1), m.group(2)
+        if "audio" in kind if "(" in kind else under_audio_header:
+            devices.append(name)
+    return devices
+
+def _finish_recording(proc, out_file, timeout=30.0):
+    """Ask FFmpeg to stop, wait for it, and check the result.
+
+    Can take seconds while FFmpeg closes the file, so never call it on the
+    window thread.
+
+    Returns:
+        ``(ok, problem)``; ``problem`` is empty when the recording is good.
+    """
+    if proc.poll() is None:
+        try:
+            proc.stdin.write(b"q")
+            proc.stdin.flush()
+        except OSError:
+            pass  # It ended in this very moment; wait() below tells how.
+    try:
+        code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        return False, "FFmpeg did not finish in time and was stopped. The file may not play."
+    if code != 0:
+        return False, f"FFmpeg stopped with an error (code {code}). The file may not play."
+    try:
+        size = os.path.getsize(out_file)
+    except OSError:
+        size = 0
+    if size == 0:
+        return False, "FFmpeg wrote no video."
+    return True, ""
 
 def _gpu_key_from_label(label):
     l = label.lower()
@@ -358,17 +372,72 @@ def _chroma_depth_keys(chroma_label, depth_label):
     return chroma, depth
 
 def _pix_fmt(chroma_label, depth_label, gpu_key):
-    chroma, depth = _chroma_depth_keys(chroma_label, depth_label)
+    return _pix_fmt_for(*_chroma_depth_keys(chroma_label, depth_label), gpu_key)
+
+def _pix_fmt_for(chroma, depth, gpu_key):
     sw, nv, amd, qsv = PIX_FMT_MAP.get((chroma, depth), ("yuv420p",)*4)
     if gpu_key == "nvidia": return nv
     if gpu_key == "amd":    return amd
     if gpu_key == "intel":  return qsv
     return sw
 
-def _check_compat_warning(gpu_key, codec_key, chroma_label, depth_label):
-    """Return a warning string if the combination is known-unsupported, else None."""
-    chroma, depth = _chroma_depth_keys(chroma_label, depth_label)
-    return _UNSUPPORTED.get((gpu_key, codec_key, chroma, depth))
+# ── Convert ───────────────────────────────────────────────────────────────────
+# Which codecs a file format can hold.
+FORMAT_CODECS = {
+    "mp4":  ("libx264", "libx265", "libvpx-vp9"),
+    "mkv":  ("libx264", "libx265", "libvpx-vp9"),
+    "mov":  ("libx264", "libx265"),
+    "webm": ("libvpx-vp9",),
+}
+
+def _free_name(path):
+    """Return *path*, or "name (2).ext" and so on when that file exists already."""
+    base, ext = os.path.splitext(path)
+    number = 1
+    while os.path.exists(path):
+        number += 1
+        path = f"{base} ({number}){ext}"
+    return path
+
+def _time_left(fraction, elapsed):
+    """Return "about 3 min left", or "" while it is too early to tell."""
+    if fraction < 0.02 or elapsed < 2:
+        return ""
+    left = elapsed * (1 - fraction) / fraction
+    return f"about {left / 60:.0f} min left" if left >= 90 else f"about {max(1, round(left))} s left"
+
+def _run_conversion(cmd, on_start, on_progress):
+    """Run FFmpeg and tell how far it is.
+
+    Args:
+        cmd: The FFmpeg command.
+        on_start: Gets the process, so that it can be stopped.
+        on_progress: Gets a number from 0 to 1, about twice a second.
+
+    Returns:
+        The exit code and the last lines FFmpeg wrote.
+    """
+    proc = subprocess.Popen(
+        [cmd[0], "-progress", "pipe:1", "-nostats", *cmd[1:]],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace",
+        creationflags=subprocess.CREATE_NO_WINDOW)
+    end_with_this_app(proc)
+    on_start(proc)
+    total = 0.0
+    tail = deque(maxlen=12)
+    for line in proc.stdout:
+        key, equals, value = line.strip().partition("=")
+        if equals and re.fullmatch(r"[a-z0-9_]+", key):  # a progress report
+            if key == "out_time_us" and value.isdigit() and total:
+                on_progress(min(1.0, int(value) / 1_000_000 / total))
+            continue
+        length = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", line)
+        if length and not total:
+            hours, minutes, seconds = length.groups()
+            total = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+        tail.append(line.rstrip())
+    return proc.wait(), "\n".join(tail)
 
 def _build_video_codec_args(codec_key, gpu_key, crf, speed_label, fmt):
     encoder = ENCODER_MAP[codec_key].get(gpu_key, ENCODER_MAP[codec_key]["cpu"])
@@ -400,16 +469,15 @@ def _build_video_codec_args(codec_key, gpu_key, crf, speed_label, fmt):
 def run_tool():
     win = ctk.CTkToplevel()
     win.title("FFmpeg Studio")
-    win.geometry("750x720")
+    win.geometry("780x860")
     win.resizable(True, True)
     win.grab_set()
 
-    # ── detect hardware once (actually tests each encoder) ───────────────────
-    gpu_options, gpu_label_to_key, hevc_ok, best_gpu_key = _probe_hardware()
-    audio_devices = _detect_audio_devices()
-
-    best_gpu_label = next((g for g in gpu_options
-                           if gpu_label_to_key.get(g) == best_gpu_key), gpu_options[0])
+    # Filled by _show_hardware: the encoder tests take seconds, so they run in
+    # the background after the window is up. Recording waits for them.
+    CHECKING = "Checking your graphics card…"
+    gpu_label_to_key = {}
+    modes = set()  # (gpu, codec, chroma, depth) that passed the test on this PC
 
     # ── variables ────────────────────────────────────────────────────────────
     output_dir_var    = ctk.StringVar(value=str(get_path(
@@ -417,18 +485,20 @@ def run_tool():
     fps_var           = ctk.IntVar(value=60)
     crf_var           = ctk.IntVar(value=23)
     resolution_var    = ctk.StringVar(value="Native (your screen)")
-    gpu_var           = ctk.StringVar(value=best_gpu_label)
+    gpu_var           = ctk.StringVar(value=CHECKING)
     speed_var         = ctk.StringVar(value="Ultrafast")
     codec_var         = ctk.StringVar(value="H.264  (most compatible)")
     color_range_var   = ctk.StringVar(value="Full Range  (recommended for PC / Gaming)")
     chroma_var        = ctk.StringVar(value="4:2:0  (standard — widest compatibility)")
     bit_depth_var     = ctk.StringVar(value="8-bit")
     capture_audio_var = ctk.BooleanVar(value=True)
-    audio_device_var  = ctk.StringVar(value=audio_devices[0] if audio_devices else "")
+    audio_device_var  = ctk.StringVar(value="")
 
     recording_proc    = None
     record_start_time = None
     timer_running     = False
+    stopping          = False  # FFmpeg was asked to stop and is closing the file
+    closing           = False  # close the window as soon as the file is done
     _lockable_widgets = []
 
     # ── helpers ──────────────────────────────────────────────────────────────
@@ -453,7 +523,33 @@ def run_tool():
         capture_audio_var.set(p["audio"])
         _refresh_crf_label()
         preset_hint_label.configure(text=p["hint"])
-        set_status(f'Preset "{name}" applied.', "#4CAF50")
+        set_status(f'Preset "{name}" applied.', theme.GOOD)
+        _fit_modes()
+
+    def _fit_modes(*_):
+        """Offer only the modes that work with the chosen encoder and codec."""
+        if not modes:
+            return  # still testing, or FFmpeg is missing (Start says so)
+        gpu = _resolved_gpu_key()
+        switched = []
+
+        def fit(menu, var, options, works):
+            usable = [o for o in options if works(o)]
+            menu.configure(values=usable)
+            if var.get() not in usable:
+                switched.append(f"{var.get().split('  ')[0]} → {usable[0].split('  ')[0]}")
+                var.set(usable[0])
+
+        fit(codec_menu, codec_var, CODEC_OPTIONS,
+            lambda o: _can_encode(modes, gpu, _codec_key_from_label(o)))
+        codec = _codec_key_from_label(codec_var.get())
+        fit(chroma_menu, chroma_var, CHROMA_OPTIONS,
+            lambda o: _can_encode(modes, gpu, codec, _chroma_depth_keys(o, "")[0]))
+        chroma = _chroma_depth_keys(chroma_var.get(), "")[0]
+        fit(depth_menu, bit_depth_var, DEPTH_OPTIONS,
+            lambda o: _can_encode(modes, gpu, codec, chroma, _chroma_depth_keys("", o)[1]))
+        if switched:
+            set_status(f"This encoder cannot do that, so it is switched: {', '.join(switched)}", theme.WARN)
 
     def _refresh_crf_label(*_):
         v = crf_var.get()
@@ -464,6 +560,9 @@ def run_tool():
 
     def _tick_timer():
         if not timer_running:
+            return
+        if recording_proc is not None and recording_proc.poll() is not None:
+            stop_recording()  # FFmpeg ended by itself, for example on a full disk
             return
         elapsed = int(time.time() - record_start_time)
         m, s = divmod(elapsed, 60)
@@ -551,10 +650,10 @@ def run_tool():
         log_win.geometry("700x400")
         log_win.grab_set()
         ctk.CTkLabel(log_win, text=title, font=ctk.CTkFont(size=13, weight="bold"),
-                     text_color="#FF6B6B").pack(pady=(10, 4))
+                     text_color=theme.BAD).pack(pady=(10, 4))
         ctk.CTkLabel(log_win, text="FFmpeg output (last 60 lines):",
-                     font=ctk.CTkFont(size=10), text_color="gray").pack(anchor="w", padx=10)
-        txt = ctk.CTkTextbox(log_win, width=680, height=310, font=ctk.CTkFont(family="Courier", size=10))
+                     font=ctk.CTkFont(size=12), text_color=theme.TEXT_FAINT).pack(anchor="w", padx=10)
+        txt = ctk.CTkTextbox(log_win, width=680, height=310, font=ctk.CTkFont(family="Courier", size=12))
         txt.pack(padx=10, pady=(4, 10))
         # Show the last 60 lines — most relevant part is at the end
         lines = content.strip().splitlines()
@@ -570,40 +669,6 @@ def run_tool():
         except OutputDirError as e:
             messagebox.showerror("Invalid output folder", str(e), parent=win)
             return
-
-        # Warn about known-unsupported combinations before starting
-        gpu_key   = _resolved_gpu_key()
-        codec_key = _codec_key_from_label(codec_var.get())
-
-        # ── Fatal conflict check: auto-fix before attempting to record ────────
-        chroma, depth = _chroma_depth_keys(chroma_var.get(), bit_depth_var.get())
-        fatal_msg = _FATAL_CONFLICTS.get((gpu_key, codec_key, chroma, depth))
-        if fatal_msg:
-            # Auto-switch bit depth to 8-bit — don't offer "try anyway"
-            bit_depth_var.set("8-bit")
-            messagebox.showwarning("Settings Auto-Fixed", fatal_msg, parent=win)
-            return   # let user click Start again with the corrected settings
-
-        # H.265 encoder test — catches driver-too-old errors before they create 0-byte files
-        if codec_key == "h265" and gpu_key not in hevc_ok:
-            enc_name = ENCODER_MAP["h265"].get(gpu_key, "hevc_nvenc")
-            if not messagebox.askyesno(
-                "H.265 Not Supported",
-                f"The H.265 encoder ({enc_name}) did not pass the hardware test on startup.\n\n"
-                f"This is likely because your GPU driver is too old.\n"
-                f"For NVIDIA: driver 570.0+ is required.\n\n"
-                f"Switch to H.264 for a guaranteed working recording, "
-                f"or click Yes to try H.265 anyway.",
-                parent=win,
-            ):
-                codec_var.set("H.264  (most compatible)")
-                return
-
-        warn = _check_compat_warning(gpu_key, codec_key, chroma_var.get(), bit_depth_var.get())
-        if warn:
-            if not messagebox.askyesno("Compatibility Warning",
-                                       f"{warn}\n\nContinue anyway?", parent=win):
-                return
 
         timestamp = time.strftime("%Y%m%d_%H%M%S")
         out_file  = os.path.join(out_dir, f"gameplay_{timestamp}.mp4")
@@ -623,6 +688,11 @@ def run_tool():
                 stderr=log_file,         # both streams → log file
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
+            # If this window is killed, the recording must not go on unseen.
+            end_with_this_app(recording_proc)
+            recording_proc._log_file = log_file
+            recording_proc._log_path = log_path
+            recording_proc._out_file = out_file
         except FileNotFoundError:
             messagebox.showerror("FFmpeg not found",
                                  "FFmpeg was not found. Make sure it is installed and in your PATH.", parent=win)
@@ -641,12 +711,16 @@ def run_tool():
         # Disable controls immediately while we verify startup
         start_rec_btn.configure(state="disabled", text="Starting…")
         _set_lock("disabled")
-        set_status("Starting FFmpeg…", "#FFA500")
+        set_status("Starting FFmpeg…", theme.WARN)
+
+        proc = recording_proc
 
         def _verify_startup():
             """Wait 2.5 s then check if FFmpeg is still alive."""
             time.sleep(2.5)
-            ret = recording_proc.poll()
+            if recording_proc is not proc or stopping:
+                return  # stopped meanwhile, stop_recording reports it
+            ret = proc.poll()
 
             if ret is not None:
                 # FFmpeg already exited → failure
@@ -663,64 +737,82 @@ def run_tool():
                     pass
 
                 def _on_fail():
+                    nonlocal recording_proc
+                    if recording_proc is not proc or stopping:
+                        return
+                    recording_proc = None
                     start_rec_btn.configure(state="normal", text="▶  Start Recording")
-                    stop_rec_btn.configure(state="disabled")
+                    stop_rec_btn.configure(state="disabled", fg_color=theme.CONTROL)
                     _set_lock("normal")
-                    set_status("Recording failed — see error log.", "red")
+                    set_status("Recording failed — see error log.", theme.BAD)
                     _show_ffmpeg_log(log_path, "Recording Failed")
 
-                win.after(0, _on_fail)
+                safe_after(win, 0, _on_fail)
             else:
                 # Still running → recording started successfully
                 nonlocal record_start_time, timer_running
                 record_start_time = time.time()
                 timer_running = True
-                win.after(0, _tick_timer)
+                safe_after(win, 0, _tick_timer)
 
                 def _on_success():
                     start_rec_btn.configure(text="▶  Start Recording")
-                    stop_rec_btn.configure(state="normal")
-                    set_status(f"Recording  →  {os.path.basename(out_file)}", "#4CAF50")
+                    stop_rec_btn.configure(state="normal", fg_color=theme.DANGER)
+                    set_status(f"Recording  →  {os.path.basename(out_file)}", theme.GOOD)
                     out_file_label.configure(text=out_file)
 
-                win.after(0, _on_success)
-
-                # Store log_file ref so stop_recording can close and clean up
-                recording_proc._log_file = log_file
-                recording_proc._log_path = log_path
+                safe_after(win, 0, _on_success)
 
         threading.Thread(target=_verify_startup, daemon=True).start()
 
     def stop_recording():
-        nonlocal recording_proc, timer_running
-        if recording_proc is None:
+        """Stop FFmpeg in the background, then report what really happened."""
+        nonlocal timer_running, stopping
+        if recording_proc is None or stopping:
             return
+        proc = recording_proc
+        stopping = True
         timer_running = False
-        set_status("Stopping — finalising file…", "#FFA500")
-        try:
-            recording_proc.stdin.write(b"q")
-            recording_proc.stdin.flush()
-            recording_proc.wait(timeout=15)
-        except (OSError, BrokenPipeError, subprocess.TimeoutExpired):
-            recording_proc.kill()
-        # Close the log file handle and clean up temp log
-        lf = getattr(recording_proc, "_log_file", None)
-        if lf:
-            try:
-                lf.close()
-            except OSError:
-                pass
-        lp = getattr(recording_proc, "_log_path", None)
-        if lp:
-            try:
-                os.remove(lp)
-            except OSError:
-                pass
+        stop_rec_btn.configure(state="disabled", fg_color=theme.CONTROL)
+        set_status("Stopping — finalising file…", theme.WARN)
+
+        result = []
+        threading.Thread(
+            target=lambda: result.append(_finish_recording(proc, proc._out_file)),
+            daemon=True).start()
+
+        def _await_file():
+            if result:
+                _recording_ended(proc, *result[0])
+            else:
+                win.after(100, _await_file)
+
+        _await_file()
+
+    def _recording_ended(proc, ok, problem):
+        nonlocal recording_proc, stopping
         recording_proc = None
-        start_rec_btn.configure(state="normal")
-        stop_rec_btn.configure(state="disabled")
+        stopping = False
+        try:
+            proc._log_file.close()
+        except OSError:
+            pass
+        if closing:
+            if not ok:
+                messagebox.showwarning("Recording not saved properly", problem, parent=win)
+            win.destroy()
+            return
+        start_rec_btn.configure(state="normal", text="▶  Start Recording")
         _set_lock("normal")
-        set_status("Recording saved.", "#4CAF50")
+        if ok:
+            set_status("Recording saved.", theme.GOOD)
+            try:
+                os.remove(proc._log_path)
+            except OSError:
+                pass
+        else:
+            set_status(problem, theme.BAD)
+            _show_ffmpeg_log(proc._log_path, "Recording Failed")
 
     def _set_lock(state):
         for w in _lockable_widgets:
@@ -735,7 +827,7 @@ def run_tool():
     ctk.CTkLabel(win, text="FFmpeg Studio",
                  font=ctk.CTkFont(size=22, weight="bold")).pack(pady=(14, 0))
     ctk.CTkLabel(win, text="Record gameplay  •  Convert videos",
-                 font=ctk.CTkFont(size=12), text_color="gray").pack(pady=(2, 6))
+                 font=ctk.CTkFont(size=12), text_color=theme.TEXT_FAINT).pack(pady=(2, 6))
 
     tabview = ctk.CTkTabview(win, width=720, height=600)
     tabview.pack(padx=14, pady=(0, 4), fill="both", expand=True)
@@ -751,10 +843,10 @@ def run_tool():
     rt = rt_scroll
 
     def _section(parent, text):
-        f = ctk.CTkFrame(parent, fg_color="#1e1e1e", corner_radius=10)
+        f = ctk.CTkFrame(parent, fg_color=theme.SURFACE, corner_radius=10)
         f.pack(fill="x", padx=6, pady=(8, 0))
         ctk.CTkLabel(f, text=text, font=ctk.CTkFont(size=13, weight="bold"),
-                     text_color="#3a9fd8").pack(anchor="w", padx=12, pady=(8, 4))
+                     text_color=theme.INFO).pack(anchor="w", padx=12, pady=(8, 4))
         return f
 
     def _row(parent):
@@ -763,8 +855,8 @@ def run_tool():
         return f
 
     def _hint(parent, text):
-        ctk.CTkLabel(parent, text=text, font=ctk.CTkFont(size=10),
-                     text_color="#666666", wraplength=640, justify="left").pack(
+        ctk.CTkLabel(parent, text=text, font=ctk.CTkFont(size=12),
+                     text_color=theme.TEXT_FAINT, wraplength=640, justify="left").pack(
                          anchor="w", padx=16, pady=(0, 6))
 
     def _label(parent, text, width=145):
@@ -773,19 +865,12 @@ def run_tool():
     # ── Presets ──────────────────────────────────────────────────────────────
     ps = _section(rt, "Quick Presets")
     btn_row = _row(ps)
-    preset_colors = {
-        "Max Quality":     ("#1a6b3a", "#145530"),
-        "Balanced":        ("#1a4f8c", "#133b6e"),
-        "Streaming Ready": ("#7a4a00", "#5c3800"),
-        "Storage Saver":   ("#4a1a7a", "#38135c"),
-    }
-    for name, (fg, hov) in preset_colors.items():
+    for name in ("Max Quality", "Balanced", "Streaming Ready", "Storage Saver"):
         ctk.CTkButton(btn_row, text=name, width=148, height=34,
-                      fg_color=fg, hover_color=hov,
                       command=lambda n=name: apply_preset(n)).pack(side="left", padx=3, pady=6)
 
     preset_hint_label = ctk.CTkLabel(ps, text="Select a preset above, or customize the options below.",
-                                     font=ctk.CTkFont(size=10), text_color="#888888",
+                                     font=ctk.CTkFont(size=12), text_color=theme.TEXT_FAINT,
                                      wraplength=660, justify="left")
     preset_hint_label.pack(anchor="w", padx=14, pady=(0, 8))
 
@@ -820,7 +905,8 @@ def run_tool():
 
     r = _row(vs)
     _label(r, "GPU / Encoder:")
-    gpu_menu = ctk.CTkOptionMenu(r, variable=gpu_var, values=gpu_options, width=320)
+    gpu_menu = ctk.CTkOptionMenu(r, variable=gpu_var, values=[CHECKING], width=320,
+                                 command=_fit_modes)
     gpu_menu.pack(side="left")
     _lockable_widgets.append(gpu_menu)
     _hint(vs, "GPU encoders (NVIDIA/AMD) offload encoding to your graphics card — minimal CPU impact while gaming.\n"
@@ -832,8 +918,8 @@ def run_tool():
     q_slider.pack(side="left")
     crf_num_label = ctk.CTkLabel(r, text="23", width=28, font=ctk.CTkFont(weight="bold"))
     crf_num_label.pack(side="left", padx=(8, 4))
-    crf_desc_label = ctk.CTkLabel(r, text=_crf_label(23), text_color="#4CAF50",
-                                  font=ctk.CTkFont(size=11))
+    crf_desc_label = ctk.CTkLabel(r, text=_crf_label(23), text_color=theme.GOOD,
+                                  font=ctk.CTkFont(size=12))
     crf_desc_label.pack(side="left")
     _lockable_widgets.append(q_slider)
     _hint(vs, "Lower = better quality and larger files. 16–23 is ideal for footage you plan to edit later.")
@@ -858,11 +944,13 @@ def run_tool():
     ]
     r = _row(cs)
     _label(r, "Video Codec:")
-    codec_menu = ctk.CTkOptionMenu(r, variable=codec_var, values=CODEC_OPTIONS, width=340)
+    codec_menu = ctk.CTkOptionMenu(r, variable=codec_var, values=CODEC_OPTIONS, width=340,
+                                   command=_fit_modes)
     codec_menu.pack(side="left")
     _lockable_widgets.append(codec_menu)
     _hint(cs, "H.265 gives noticeably better color and detail than H.264 at the same file size, with only a small CPU/GPU increase.\n"
-              "AV1 is the best codec available but encodes slowly — only use it for archiving, not live recording.")
+              "AV1 is the best codec available but encodes slowly — only use it for archiving, not live recording.\n"
+              "The lists here show only what your PC can record; the app tests that at the start.")
 
     COLOR_RANGE_OPTIONS = [
         "Full Range  (recommended for PC / Gaming)",
@@ -884,7 +972,8 @@ def run_tool():
     ]
     r = _row(cs)
     _label(r, "Chroma Subsampling:")
-    chroma_menu = ctk.CTkOptionMenu(r, variable=chroma_var, values=CHROMA_OPTIONS, width=340)
+    chroma_menu = ctk.CTkOptionMenu(r, variable=chroma_var, values=CHROMA_OPTIONS, width=340,
+                                    command=_fit_modes)
     chroma_menu.pack(side="left")
     _lockable_widgets.append(chroma_menu)
     _hint(cs, "Controls how much color information is stored vs. just brightness.\n"
@@ -900,8 +989,7 @@ def run_tool():
     _lockable_widgets.append(depth_menu)
     _hint(cs, "8-bit — standard; works with all encoders and players.\n"
               "10-bit — 4× more color levels, eliminates banding in dark areas and smooth gradients.\n"
-              "⚠ GPU H.264 encoders (NVENC, AMF, QSV) do NOT support 10-bit — it will be auto-switched to 8-bit.\n"
-              "For 10-bit GPU recording, use H.265 instead. CPU encoder supports 10-bit with any codec.")
+              "GPU encoders do 10-bit only with H.265. The CPU encoder does it with H.264 too.")
 
     # ── Audio ─────────────────────────────────────────────────────────────────
     aus = _section(rt, "Audio")
@@ -912,25 +1000,30 @@ def run_tool():
 
     r = _row(aus)
     _label(r, "Audio Device:")
-    if audio_devices:
-        aud_menu = ctk.CTkOptionMenu(r, variable=audio_device_var,
-                                     values=audio_devices, width=380)
-        aud_menu.pack(side="left")
-        _lockable_widgets.append(aud_menu)
-        _hint(aus, "Select your microphone or headset.\n"
-                   "For in-game / desktop audio (what you hear): enable 'Stereo Mix' in Windows Sound Settings "
-                   "→ Recording devices → right-click → Show Disabled Devices.")
-    else:
-        ctk.CTkLabel(r, text="No audio devices found.", text_color="#FF6B6B").pack(side="left")
+    audio_row = r
+
+    def _show_audio_devices(audio_devices):
+        if audio_devices:
+            audio_device_var.set(audio_devices[0])
+            aud_menu = ctk.CTkOptionMenu(audio_row, variable=audio_device_var,
+                                         values=audio_devices, width=380)
+            aud_menu.pack(side="left")
+            _lockable_widgets.append(aud_menu)
+            _hint(aus, "Select your microphone or headset.\n"
+                       "For in-game / desktop audio (what you hear): enable 'Stereo Mix' in Windows Sound Settings "
+                       "→ Recording devices → right-click → Show Disabled Devices.")
+        else:
+            ctk.CTkLabel(audio_row, text="No audio devices found.", text_color=theme.BAD).pack(side="left")
 
     # ── Record Controls ───────────────────────────────────────────────────────
-    ctrl = ctk.CTkFrame(rt, fg_color="#1e1e1e", corner_radius=10)
-    ctrl.pack(fill="x", padx=6, pady=(12, 8))
+    # Below the scrolling part, so Start and Stop are always in view.
+    ctrl = ctk.CTkFrame(tabview.tab("Record"), fg_color=theme.SURFACE, corner_radius=10)
+    ctrl.pack(side="bottom", fill="x", padx=6, pady=(8, 4), before=rt_scroll._parent_frame)
 
     timer_row = ctk.CTkFrame(ctrl, fg_color="transparent")
     timer_row.pack(pady=(10, 4))
     ctk.CTkLabel(timer_row, text="● REC",
-                 font=ctk.CTkFont(size=11, weight="bold"), text_color="#FF4444").pack(side="left", padx=(0, 10))
+                 font=ctk.CTkFont(size=12, weight="bold"), text_color=theme.BAD).pack(side="left", padx=(0, 10))
     timer_label = ctk.CTkLabel(timer_row, text="00:00:00",
                                font=ctk.CTkFont(size=26, weight="bold"))
     timer_label.pack(side="left")
@@ -940,20 +1033,20 @@ def run_tool():
     start_rec_btn = ctk.CTkButton(
         rec_btn_row, text="▶  Start Recording", width=200, height=44,
         font=ctk.CTkFont(size=14, weight="bold"),
-        fg_color="#2e7d32", hover_color="#1b5e20",
+        fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER,
         command=start_recording,
     )
     start_rec_btn.pack(side="left", padx=10)
     stop_rec_btn = ctk.CTkButton(
         rec_btn_row, text="■  Stop Recording", width=200, height=44,
         font=ctk.CTkFont(size=14, weight="bold"),
-        fg_color="#b71c1c", hover_color="#7f0000",
+        fg_color=theme.CONTROL, hover_color=theme.DANGER_HOVER,
         command=stop_recording, state="disabled",
     )
     stop_rec_btn.pack(side="left", padx=10)
 
-    out_file_label = ctk.CTkLabel(ctrl, text="", font=ctk.CTkFont(size=10),
-                                  text_color="gray", wraplength=680)
+    out_file_label = ctk.CTkLabel(ctrl, text="", font=ctk.CTkFont(size=12),
+                                  text_color=theme.TEXT_FAINT, wraplength=680)
     out_file_label.pack(pady=(0, 8))
 
     # ══════════════════════════════════════════════════════════════════════════
@@ -1003,7 +1096,7 @@ def run_tool():
                "no need for delay, even with this app visible.")
 
     # region controls frame — shown only in Custom Region mode
-    region_frame = ctk.CTkFrame(crs, fg_color="#161616", corner_radius=8)
+    region_frame = ctk.CTkFrame(crs, fg_color=theme.INSET, corner_radius=8)
 
     def _toggle_region_frame(*_):
         if cap_mode_var.get() == "Custom Region":
@@ -1016,7 +1109,7 @@ def run_tool():
     # ── Region display + selector button ─────────────────────────────────────
     region_info_label = ctk.CTkLabel(
         region_frame, text="No region selected — click 'Select on Screen' or use a preset",
-        font=ctk.CTkFont(size=11), text_color="#FFA500")
+        font=ctk.CTkFont(size=12), text_color=theme.WARN)
     region_info_label.pack(anchor="w", padx=12, pady=(8, 4))
 
     def _update_region_display():
@@ -1024,23 +1117,23 @@ def run_tool():
         ratio = _guess_ratio(w, h)
         region_info_label.configure(
             text=f"Region: {w}×{h}  ({ratio})  at position ({x}, {y})",
-            text_color="#4CAF50")
+            text_color=theme.GOOD)
         cap_rx_var.set(str(x)); cap_ry_var.set(str(y))
         cap_rw_var.set(str(w)); cap_rh_var.set(str(h))
 
     sel_row = _row(region_frame)
     sel_btn = ctk.CTkButton(
         sel_row, text="⊹  Select on Screen", width=180, height=34,
-        fg_color="#3a7ebf", hover_color="#2b6194",
+        fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER,
         command=lambda: _open_region_selector())
     sel_btn.pack(side="left", padx=(0, 12))
     ctk.CTkLabel(sel_row, text="Hold Shift while dragging to snap to 16:9",
-                 font=ctk.CTkFont(size=10), text_color="#555555").pack(side="left")
+                 font=ctk.CTkFont(size=12), text_color=theme.TEXT_FAINT).pack(side="left")
 
     # ── Preset dimensions ─────────────────────────────────────────────────────
     ctk.CTkLabel(region_frame, text="Presets (centered on screen):",
-                 font=ctk.CTkFont(size=11, weight="bold"),
-                 text_color="#888888").pack(anchor="w", padx=12, pady=(8, 2))
+                 font=ctk.CTkFont(size=12, weight="bold"),
+                 text_color=theme.TEXT_FAINT).pack(anchor="w", padx=12, pady=(8, 2))
 
     preset_grid = ctk.CTkFrame(region_frame, fg_color="transparent")
     preset_grid.pack(fill="x", padx=10, pady=(0, 6))
@@ -1058,15 +1151,15 @@ def run_tool():
         row_n = i // 4
         btn = ctk.CTkButton(
             preset_grid, text=f"{label}\n{desc}",
-            width=155, height=40, font=ctk.CTkFont(size=10),
-            fg_color="#2a2a2a", hover_color="#3a3a3a",
+            width=155, height=40, font=ctk.CTkFont(size=12),
+            fg_color=theme.SURFACE, hover_color=theme.CONTROL_HOVER,
             command=lambda w=pw, h=ph: _apply_region_preset(w, h))
         btn.grid(row=row_n, column=col, padx=3, pady=3)
 
     # ── Manual X/Y/W/H fields ─────────────────────────────────────────────────
     ctk.CTkLabel(region_frame, text="Manual entry:",
-                 font=ctk.CTkFont(size=11, weight="bold"),
-                 text_color="#888888").pack(anchor="w", padx=12, pady=(6, 2))
+                 font=ctk.CTkFont(size=12, weight="bold"),
+                 text_color=theme.TEXT_FAINT).pack(anchor="w", padx=12, pady=(6, 2))
 
     manual_row = _row(region_frame)
     cap_rx_var = ctk.StringVar(value="0")
@@ -1088,7 +1181,7 @@ def run_tool():
             cap_region.update({"x": x, "y": y, "w": w, "h": h})
             _update_region_display()
         except ValueError:
-            set_status("Invalid region values.", "red")
+            set_status("Invalid region values.", theme.BAD)
 
     ctk.CTkButton(manual_row, text="Apply", width=70,
                   command=_apply_manual_region).pack(side="left")
@@ -1146,12 +1239,12 @@ def run_tool():
 
         # ── Instruction bar (semi-opaque dark pill at top) ────────────────
         bar_h = 48
-        cv.create_rectangle(0, 0, sw, bar_h, fill="#000000",
+        cv.create_rectangle(0, 0, sw, bar_h, fill=theme.INSET,
                             stipple="gray75", outline="", tags="bar_bg")
         cv.create_text(sw // 2, bar_h // 2,
                        text="Click and drag to select a region   •   "
                             "Shift = snap to 16:9   •   Esc = cancel",
-                       fill="white", font=("Arial", 13, "bold"), tags="bar_txt")
+                       fill=theme.TEXT, font=("Arial", 13, "bold"), tags="bar_txt")
 
         # ── Live selection elements ────────────────────────────────────────
         # 4 dim rectangles that surround the selection (replace full-screen dim)
@@ -1161,29 +1254,29 @@ def run_tool():
 
         # Selection border + corner handles
         sel_border = cv.create_rectangle(0, 0, 0, 0,
-                                         outline="#00ff88", width=2,
+                                         outline=theme.GOOD, width=2,
                                          fill="", tags="sel")
         # Corner handles (small squares)
         handle_size = 6
         handles = []
         for _ in range(4):
             h = cv.create_rectangle(0, 0, handle_size, handle_size,
-                                    fill="#00ff88", outline="white",
+                                    fill=theme.GOOD_FILL, outline=theme.TEXT,
                                     width=1, tags="sel_handle")
             handles.append(h)
 
         # Dimension badge (dark pill behind text)
         dim_badge_bg  = cv.create_rectangle(0, 0, 0, 0,
-                                            fill="#000000", stipple="gray75",
+                                            fill=theme.INSET, stipple="gray75",
                                             outline="", tags="dim_badge")
         dim_badge_txt = cv.create_text(0, 0, text="",
-                                       fill="white",
+                                       fill=theme.TEXT,
                                        font=("Arial", 13, "bold"),
                                        tags="dim_badge_txt")
 
         # Position label (top-left of selection)
         pos_txt = cv.create_text(0, 0, text="", anchor="nw",
-                                 fill="#cccccc", font=("Arial", 10),
+                                 fill=theme.TEXT, font=("Arial", 10),
                                  tags="pos_txt")
 
         def _hide_initial_dim():
@@ -1335,26 +1428,40 @@ def run_tool():
     _label(r, "Delay before capture:")
     for val, lbl in {0: "None", 3: "3 sec", 5: "5 sec", 10: "10 sec"}.items():
         ctk.CTkRadioButton(r, text=lbl, variable=cap_delay_var, value=val).pack(side="left", padx=(0, 14))
-    _hint(cap_ds, "With Custom Region selected, delay is usually not needed — the region is already defined.\n"
-                  "Use delay for Full Screen if you need to switch windows first.")
+    _hint(cap_ds, "For Full Screen this app hides itself while it takes the picture.\n"
+                  "Use a delay if you want to open a menu or switch windows first.")
 
     # ── Capture Controls ─────────────────────────────────────────────────────
-    cap_ctrl = ctk.CTkFrame(cp, fg_color="#1e1e1e", corner_radius=10)
-    cap_ctrl.pack(fill="x", padx=6, pady=(12, 8))
-
-    cap_countdown_label = ctk.CTkLabel(cap_ctrl, text="",
-                                       font=ctk.CTkFont(size=28, weight="bold"), text_color="#FFA500")
-    cap_countdown_label.pack(pady=(10, 2))
+    cap_ctrl = ctk.CTkFrame(cap_tab, fg_color=theme.SURFACE, corner_radius=10)
+    cap_ctrl.pack(side="bottom", fill="x", padx=6, pady=(8, 4), before=cap_scroll._parent_frame)
 
     cap_btn_row = ctk.CTkFrame(cap_ctrl, fg_color="transparent")
-    cap_btn_row.pack(pady=(4, 6))
+    cap_btn_row.pack(pady=(10, 2))
 
-    def _do_capture():
+    def _shoot():
+        """Take the picture; for the full screen this window steps aside first."""
         try:
             out_d = str(_validate_output_dir(cap_out_var.get()))
         except OutputDirError as e:
             messagebox.showerror("Invalid output folder", str(e), parent=win)
+            cap_btn.configure(state="normal", text=CAP_BTN_TEXT)
             return
+        set_status("Capturing…", theme.WARN)
+        hide = cap_mode_var.get() == "Full Screen"
+
+        def work():
+            try:
+                _do_capture(out_d)
+            finally:
+                if hide:
+                    safe_after(win, 0, win.deiconify)
+
+        if hide:
+            win.withdraw()
+        # Windows fades a window out; without the wait it is still in the picture.
+        win.after(350 if hide else 0, lambda: threading.Thread(target=work, daemon=True).start())
+
+    def _do_capture(out_d):
         fmt_key = cap_fmt_var.get()
         ext, _  = CAP_FORMATS[fmt_key]
         scale   = RESOLUTIONS.get(cap_res_var.get())
@@ -1401,57 +1508,49 @@ def run_tool():
             result = subprocess.run(cmd, capture_output=True,
                                     creationflags=subprocess.CREATE_NO_WINDOW)
             if result.returncode == 0:
-                win.after(0, lambda: (
+                safe_after(win, 0, lambda: (
                     cap_result_label.configure(text=out_file),
-                    set_status(f"Screenshot saved  →  {os.path.basename(out_file)}", "#4CAF50"),
-                    cap_btn.configure(state="normal", text="📷  Capture Screenshot"),
+                    set_status(f"Screenshot saved  →  {os.path.basename(out_file)}", theme.GOOD),
+                    cap_btn.configure(state="normal", text=CAP_BTN_TEXT),
                 ))
             else:
                 err = result.stderr.decode("utf-8", errors="replace")[-200:]
-                win.after(0, lambda e=err: (
-                    set_status("Capture failed.", "red"),
-                    cap_result_label.configure(text=e, text_color="#FF6B6B"),
-                    cap_btn.configure(state="normal", text="📷  Capture Screenshot"),
+                safe_after(win, 0, lambda e=err: (
+                    set_status("Capture failed.", theme.BAD),
+                    cap_result_label.configure(text=e, text_color=theme.BAD),
+                    cap_btn.configure(state="normal", text=CAP_BTN_TEXT),
                 ))
-        except (OSError, subprocess.SubprocessError, ValueError) as e:
-            win.after(0, lambda: (
-                set_status(f"Error: {e}", "red"),
-                cap_btn.configure(state="normal", text="📷  Capture Screenshot"),
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            safe_after(win, 0, lambda e=exc: (
+                set_status(f"Error: {e}", theme.BAD),
+                cap_btn.configure(state="normal", text=CAP_BTN_TEXT),
             ))
 
     def _start_capture_with_delay():
         delay = cap_delay_var.get()
         cap_btn.configure(state="disabled")
-        cap_result_label.configure(text="", text_color="gray")
-
-        if delay == 0:
-            cap_countdown_label.configure(text="")
-            set_status("Capturing…", "#FFA500")
-            threading.Thread(target=_do_capture, daemon=True).start()
-            return
+        cap_result_label.configure(text="", text_color=theme.TEXT_FAINT)
 
         def _countdown(remaining):
             if remaining > 0:
-                cap_countdown_label.configure(text=f"Capturing in {remaining}…")
+                cap_btn.configure(text=f"Capturing in {remaining}…")
                 win.after(1000, lambda: _countdown(remaining - 1))
             else:
-                cap_countdown_label.configure(text="📷")
-                set_status("Capturing…", "#FFA500")
-                threading.Thread(target=_do_capture, daemon=True).start()
-                win.after(500, lambda: cap_countdown_label.configure(text=""))
+                _shoot()
 
         _countdown(delay)
 
+    CAP_BTN_TEXT = "📷  Capture Screenshot"
     cap_btn = ctk.CTkButton(
-        cap_btn_row, text="📷  Capture Screenshot", width=220, height=44,
+        cap_btn_row, text=CAP_BTN_TEXT, width=220, height=44,
         font=ctk.CTkFont(size=14, weight="bold"),
-        fg_color="#1a4f8c", hover_color="#133b6e",
+        fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER,
         command=_start_capture_with_delay,
     )
     cap_btn.pack()
 
-    cap_result_label = ctk.CTkLabel(cap_ctrl, text="", font=ctk.CTkFont(size=10),
-                                    text_color="gray", wraplength=680)
+    cap_result_label = ctk.CTkLabel(cap_ctrl, text="", font=ctk.CTkFont(size=12),
+                                    text_color=theme.TEXT_FAINT, wraplength=680)
     cap_result_label.pack(pady=(2, 8))
 
     # ══════════════════════════════════════════════════════════════════════════
@@ -1516,6 +1615,8 @@ def run_tool():
     conv_limited_var   = ctk.BooleanVar(value=True)
     conv_faststart_var = ctk.BooleanVar(value=True)
     conv_src_full_var  = ctk.BooleanVar(value=True)
+    conv_state = {"running": False, "cancelled": False, "proc": None}
+    conv_codec_buttons = {}
 
     conv_preset_hint_label = None   # set after UI is built
 
@@ -1530,7 +1631,7 @@ def run_tool():
         conv_faststart_var.set(p["faststart"])
         _refresh_conv_crf()
         conv_preset_hint_label.configure(text=p["hint"])
-        set_status(f'Convert preset "{name}" applied.', "#4CAF50")
+        set_status(f'Convert preset "{name}" applied.', theme.GOOD)
 
     def _refresh_conv_crf(*_):
         v = conv_crf_var.get()
@@ -1566,7 +1667,7 @@ def run_tool():
             cmd += ["-vcodec", codec, "-crf", str(crf), "-preset", "medium",
                     "-pix_fmt", "yuv420p"]
         elif codec == "libvpx-vp9":
-            cmd += ["-vcodec", "libvpx-vp9", "-crf", str(crf), "-b:v", "0",
+            cmd += ["-vcodec", "libvpx-vp9", "-crf", str(crf), "-b:v", "0", "-row-mt", "1",
                     "-pix_fmt", "yuv420p"]
         else:
             cmd += ["-vcodec", codec]
@@ -1619,56 +1720,84 @@ def run_tool():
             return
         fmt   = conv_fmt_var.get()
         base  = os.path.splitext(os.path.basename(in_f))[0]
-        out_f = os.path.join(out_d, f"{base}_web.{fmt}")
+        out_f = _free_name(os.path.join(out_d, f"{base}_web.{fmt}"))
         cmd   = _build_conv_cmd(in_f, out_f)
 
-        convert_btn.configure(state="disabled", text="Converting…")
+        conv_state.update(running=True, cancelled=False, proc=None)
+        convert_btn.configure(text="Cancel", fg_color=theme.CONTROL,
+                              hover_color=theme.CONTROL_HOVER, command=cancel_conversion)
         conv_progress.set(0)
-        conv_result_label.configure(text="")
-        set_status("Converting…", "#FFA500")
+        conv_result_label.configure(text="", text_color=theme.TEXT_FAINT)
+        set_status("Converting…", theme.WARN)
+        started = time.time()
+
+        def on_start(proc):
+            conv_state["proc"] = proc
+            if conv_state["cancelled"]:
+                proc.kill()
+
+        def on_progress(fraction):
+            safe_after(win, 0, lambda: show(fraction))
+
+        def show(fraction):
+            if conv_state["running"]:
+                conv_progress.set(fraction)
+                left = _time_left(fraction, time.time() - started)
+                set_status(f"Converting…  {fraction:.0%}" + (f"  •  {left}" if left else ""), theme.WARN)
 
         def run():
             try:
-                proc = subprocess.run(cmd, capture_output=True,
-                                      creationflags=subprocess.CREATE_NO_WINDOW)
-                ok = proc.returncode == 0
-                err = proc.stderr.decode("utf-8", errors="replace") if not ok else ""
+                code, output = _run_conversion(cmd, on_start, on_progress)
             except (OSError, subprocess.SubprocessError, ValueError) as e:
-                ok, err = False, str(e)
+                code, output = -1, str(e)
+            if code != 0:
+                try:
+                    os.remove(out_f)  # half a video, made by this very run
+                except OSError:
+                    pass
+            safe_after(win, 0, lambda: done(code == 0, output))
 
-            def done():
-                conv_progress.set(1)
-                convert_btn.configure(state="normal", text="Convert")
-                if ok:
-                    size_mb = os.path.getsize(out_f) / 1_048_576 if os.path.exists(out_f) else 0
-                    set_status(f"Done  →  {os.path.basename(out_f)}  ({size_mb:.1f} MB)", "#4CAF50")
-                    conv_result_label.configure(text=out_f)
-                else:
-                    set_status("Conversion failed — check settings.", "red")
-                    conv_result_label.configure(text=err[-300:] if err else "Unknown error",
-                                                text_color="#FF6B6B")
-            win.after(0, done)
+        def done(ok, output):
+            conv_state.update(running=False, proc=None)
+            convert_btn.configure(text="Convert", fg_color=theme.ACCENT,
+                                  hover_color=theme.ACCENT_HOVER, command=start_conversion)
+            conv_progress.set(1 if ok else 0)
+            if ok:
+                size_mb = os.path.getsize(out_f) / 1_048_576 if os.path.exists(out_f) else 0
+                set_status(f"Done  →  {os.path.basename(out_f)}  ({size_mb:.1f} MB)", theme.GOOD)
+                conv_result_label.configure(text=out_f)
+            elif conv_state["cancelled"]:
+                set_status("Conversion cancelled. The unfinished file is removed.", theme.TEXT_MUTED)
+            else:
+                set_status("Conversion failed — check settings.", theme.BAD)
+                conv_result_label.configure(text=output[-300:] or "Unknown error",
+                                            text_color=theme.BAD)
 
         threading.Thread(target=run, daemon=True).start()
+
+    def cancel_conversion():
+        conv_state["cancelled"] = True
+        if conv_state["proc"] is not None:
+            conv_state["proc"].kill()
+
+    def _fit_conv_codec(*_):
+        """Only offer the codecs the chosen file format can hold."""
+        usable = FORMAT_CODECS[conv_fmt_var.get()]
+        for codec, button in conv_codec_buttons.items():
+            button.configure(state="normal" if codec in usable else "disabled")
+        if conv_codec_var.get() not in usable:
+            conv_codec_var.set(usable[0])
 
     # ── Platform presets ─────────────────────────────────────────────────────
     cps = _section(ct, "Target Platform  (quick presets)")
     conv_btn_row = _row(cps)
-    preset_palette = {
-        "YouTube":      ("#b71c1c", "#7f0000"),
-        "YouTube 4K":   ("#880e0e", "#600a0a"),
-        "Discord / Web":("#1a4f8c", "#133b6e"),
-        "Twitter / X":  ("#0d4f73", "#083a56"),
-        "Archive":      ("#3a3a3a", "#222222"),
-    }
-    for name, (fg, hov) in preset_palette.items():
+    for name in ("YouTube", "YouTube 4K", "Discord / Web", "Twitter / X", "Archive"):
         ctk.CTkButton(conv_btn_row, text=name, width=126, height=32,
-                      fg_color=fg, hover_color=hov,
                       command=lambda n=name: _apply_conv_preset(n)).pack(side="left", padx=3, pady=6)
 
     conv_preset_hint_label = ctk.CTkLabel(
         cps, text="Select a platform preset above, or configure options manually below.",
-        font=ctk.CTkFont(size=10), text_color="#888888", wraplength=660, justify="left")
+        font=ctk.CTkFont(size=12), text_color=theme.TEXT_FAINT, wraplength=660, justify="left")
     conv_preset_hint_label.pack(anchor="w", padx=14, pady=(0, 8))
 
     # ── Files ────────────────────────────────────────────────────────────────
@@ -1707,7 +1836,10 @@ def run_tool():
     for val, lbl in [("libx264","H.264  (most compatible)"),
                      ("libx265","H.265  (better quality, smaller)"),
                      ("libvpx-vp9","VP9  (WebM)")]:
-        ctk.CTkRadioButton(r, text=lbl, variable=conv_codec_var, value=val).pack(side="left", padx=(0, 12))
+        conv_codec_buttons[val] = ctk.CTkRadioButton(r, text=lbl, variable=conv_codec_var, value=val)
+        conv_codec_buttons[val].pack(side="left", padx=(0, 12))
+    conv_fmt_var.trace_add("write", _fit_conv_codec)
+    _fit_conv_codec()
     _hint(cvs, "H.264 — plays everywhere: YouTube, Discord, Twitter, phones, TVs.\n"
                "H.265 — same quality at ~40% smaller file. Requires modern device/browser to play.\n"
                "VP9 — best for WebM format. Good browser support.")
@@ -1718,8 +1850,8 @@ def run_tool():
     conv_q_slider.pack(side="left")
     conv_crf_num  = ctk.CTkLabel(r, text="18", width=28, font=ctk.CTkFont(weight="bold"))
     conv_crf_num.pack(side="left", padx=(8, 4))
-    conv_crf_desc = ctk.CTkLabel(r, text=_crf_label(18), text_color="#4CAF50",
-                                 font=ctk.CTkFont(size=11))
+    conv_crf_desc = ctk.CTkLabel(r, text=_crf_label(18), text_color=theme.GOOD,
+                                 font=ctk.CTkFont(size=12))
     conv_crf_desc.pack(side="left")
     _hint(cvs, "Lower = better quality and larger file. 18 is excellent for YouTube. 26–28 for Discord/social.\n"
                "Note: H.265 at CRF 22 ≈ H.264 at CRF 18 in visual quality (H.265 compresses better).")
@@ -1758,8 +1890,8 @@ def run_tool():
                "Only applies to MP4 and MOV.")
 
     # ── Convert controls ──────────────────────────────────────────────────────
-    conv_ctrl = ctk.CTkFrame(ct, fg_color="#1e1e1e", corner_radius=10)
-    conv_ctrl.pack(fill="x", padx=6, pady=(12, 8))
+    conv_ctrl = ctk.CTkFrame(conv_tab, fg_color=theme.SURFACE, corner_radius=10)
+    conv_ctrl.pack(side="bottom", fill="x", padx=6, pady=(8, 4), before=conv_scroll._parent_frame)
 
     conv_progress = ctk.CTkProgressBar(conv_ctrl, width=640)
     conv_progress.set(0)
@@ -1768,22 +1900,61 @@ def run_tool():
     convert_btn = ctk.CTkButton(
         conv_ctrl, text="Convert", width=200, height=42,
         font=ctk.CTkFont(size=14, weight="bold"),
-        fg_color="#3a7ebf", hover_color="#2b6194",
+        fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER,
         command=start_conversion,
     )
     convert_btn.pack(pady=(4, 6))
 
-    conv_result_label = ctk.CTkLabel(conv_ctrl, text="", font=ctk.CTkFont(size=10),
-                                     text_color="gray", wraplength=660)
+    conv_result_label = ctk.CTkLabel(conv_ctrl, text="", font=ctk.CTkFont(size=12),
+                                     text_color=theme.TEXT_FAINT, wraplength=660)
     conv_result_label.pack(pady=(0, 8))
 
     # ── Status bar ────────────────────────────────────────────────────────────
-    status_label = ctk.CTkLabel(win, text="Ready", font=ctk.CTkFont(size=11), text_color="gray")
+    status_label = ctk.CTkLabel(win, text="Ready", font=ctk.CTkFont(size=12), text_color=theme.TEXT_FAINT)
     status_label.pack(side="bottom", pady=(0, 6))
 
     def on_close():
-        if recording_proc is not None:
-            stop_recording()
-        win.destroy()
+        nonlocal closing
+        if conv_state["running"]:
+            if not messagebox.askyesno("Conversion still running",
+                                       "Stop the conversion and close FFmpeg Studio?",
+                                       default="no", icon="warning", parent=win):
+                return
+            cancel_conversion()
+        if recording_proc is None:
+            win.destroy()
+            return
+        closing = True  # _recording_ended closes the window
+        stop_recording()
 
     win.protocol("WM_DELETE_WINDOW", on_close)
+
+    # ── Hardware check, now that the window is up
+    def _show_hardware(gpu_options, label_to_key, tested, best_gpu_key, audio_devices):
+        gpu_label_to_key.update(label_to_key)
+        modes.update(tested)
+        gpu_menu.configure(values=gpu_options)
+        gpu_var.set(next((g for g in gpu_options
+                          if label_to_key.get(g) == best_gpu_key), gpu_options[0]))
+        _show_audio_devices(audio_devices)
+        start_rec_btn.configure(state="normal")
+        set_status("Ready")
+        _fit_modes()
+
+    found = []
+
+    def _check_hardware():
+        found.append((*_probe_hardware(), _detect_audio_devices()))
+
+    def _await_hardware():
+        # Polled from the window: without FFmpeg the check can finish before the
+        # main loop runs, and a call from the thread would then be lost.
+        if found:
+            _show_hardware(*found[0])
+        else:
+            win.after(100, _await_hardware)
+
+    start_rec_btn.configure(state="disabled")
+    set_status(CHECKING)
+    threading.Thread(target=_check_hardware, daemon=True).start()
+    _await_hardware()

@@ -5,19 +5,26 @@ security policy modifications, and software installations.
 """
 
 import os
-import sys
 import re
 import json
-import time
 import queue
 import threading
-import subprocess
 import xml.etree.ElementTree as ET
+from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
-from typing import List, Dict, Tuple, Optional, Set
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Iterable, Iterator, List, Dict, Tuple, Optional, Set
 
+from tools._common import ui_theme as theme
+from tools._common.elevate import is_admin, restart_as_admin
+from tools._common.fast_procs import list_processes
+from tools._common.logging import get_logger
+from tools._common.security_rules import (
+    NEEDS_ADMIN, NOT_CHECKED, CannotCheck, hides_powershell, local_accounts, read_events,
+    registry_subkeys, registry_values, risky_path, run_text, scheduled_tasks,
+)
 from tools._common.threadsafe import BoundedDeque
+from tools._common.ui_fast import fast_label
 
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
@@ -43,33 +50,34 @@ except ImportError:
 # ─────────────────────────────────────────────
 
 TOOL_NAME = "Account Activity Monitor"
-TOOL_DESCRIPTION = "Track account changes, logon activity, device events, and system modifications"
+TOOL_DESCRIPTION = "Shows logins, account changes, and camera and microphone use."
 
-_CNW = 0x08000000  # CREATE_NO_WINDOW
+log = get_logger(__name__)
 
 # Colors
-C_GREEN  = "#00FF88"
-C_YELLOW = "#FFD700"
-C_RED    = "#FF4444"
-C_CYAN   = "#00BFFF"
-C_ORANGE = "#FFA500"
-C_GRAY   = "#888888"
-C_WHITE  = "#FFFFFF"
-CARD_BG  = "#1e1e1e"
-TREE_BG  = "#2b2b2b"
+C_GREEN  = theme.GOOD
+C_YELLOW = theme.WARN
+C_RED    = theme.BAD
+C_CYAN   = theme.INFO
+C_ORANGE = theme.WARN
+C_GRAY   = theme.TEXT_FAINT
+C_WHITE  = theme.TEXT
+CARD_BG  = theme.SURFACE
+TREE_BG  = theme.SURFACE
 
 # Severity colors
 SEV_COLORS = {
     "CRITICAL": C_RED,
     "WARNING": C_ORANGE,
     "INFO": C_WHITE,
+    NOT_CHECKED: theme.TEXT_MUTED,
 }
 
 # ─────────────────────────────────────────────
 # Event Definitions
 # ─────────────────────────────────────────────
 
-@dataclass
+@dataclass(frozen=True)
 class EventDef:
     event_id: int
     log: str
@@ -77,12 +85,15 @@ class EventDef:
     severity: str
     title: str
     description: str = ""
+    # Numbers are only unique per provider: 19 is an update from Windows Update,
+    # but a hardware error from WHEA. Empty = any provider of that log.
+    provider: str = ""
 
-# All tracked events organized by category
-EVENT_DEFS: Dict[int, EventDef] = {}
+# All tracked events
+EVENT_DEFS: List[EventDef] = []
 
-def _reg(eid, log, cat, sev, title, desc=""):
-    EVENT_DEFS[eid] = EventDef(eid, log, cat, sev, title, desc)
+def _reg(eid, log_name, cat, sev, title, desc="", provider=""):
+    EVENT_DEFS.append(EventDef(eid, log_name, cat, sev, title, desc, provider))
 
 # ── Account Management ──
 _reg(4720, "Security", "Account", "CRITICAL", "User account created")
@@ -107,23 +118,28 @@ _reg(1149, "Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operation
      "Logon", "WARNING", "RDP connection established")
 
 # ── Device Changes ──
-_reg(20001, "Microsoft-Windows-UserPnp/DeviceInstall", "Device", "WARNING",
-     "Driver installed")
-_reg(20003, "Microsoft-Windows-UserPnp/DeviceInstall", "Device", "INFO",
-     "Driver service added")
+_reg(20001, "System", "Device", "WARNING", "Driver installed",
+     provider="Microsoft-Windows-UserPnp")
+_reg(20003, "System", "Device", "INFO", "Driver service added",
+     provider="Microsoft-Windows-UserPnp")
 _reg(6416, "Security", "Device", "WARNING", "New external device recognized")
-_reg(400,  "Microsoft-Windows-Kernel-PnP/Device Configuration",
-     "Device", "INFO", "Device connected (PnP)")
-_reg(410,  "Microsoft-Windows-Kernel-PnP/Device Configuration",
-     "Device", "INFO", "Device disconnected (PnP)")
+_reg(400,  "Microsoft-Windows-Kernel-PnP/Configuration", "Device", "INFO", "New device set up")
+_reg(420,  "Microsoft-Windows-Kernel-PnP/Configuration", "Device", "INFO", "Device removed from Windows")
 
 # ── System Changes ──
 # Note: 6013 (uptime) excluded — fires every 12h, no security value
 # Note: 1 (time changed) excluded — NTP sync fires constantly, not suspicious
-_reg(6005, "System", "System", "INFO",     "System boot")
-_reg(6006, "System", "System", "INFO",     "System shutdown")
-_reg(6008, "System", "System", "WARNING",  "Unexpected shutdown (crash/power loss)")
-_reg(19,   "System", "System", "INFO",     "Windows Update installed")
+_reg(6005, "System", "System", "INFO",     "System boot", provider="EventLog")
+_reg(6006, "System", "System", "INFO",     "System shutdown", provider="EventLog")
+_reg(6008, "System", "System", "WARNING",  "Unexpected shutdown (crash/power loss)", provider="EventLog")
+_reg(19,   "System", "System", "INFO",     "Windows Update installed",
+     provider="Microsoft-Windows-WindowsUpdateClient")
+_CORRECTED = "Windows corrected it. If this comes often, a part can be failing or overclocked too far."
+for _id in (17, 19, 47):
+    _reg(_id, "System", "System", "WARNING", "Hardware error (corrected)", _CORRECTED,
+         provider="Microsoft-Windows-WHEA-Logger")
+_reg(18,   "System", "System", "CRITICAL", "Hardware error (serious)",
+     "The PC could not correct it. This can cause crashes.", provider="Microsoft-Windows-WHEA-Logger")
 
 # ── Security Policy ──
 _reg(4719, "Security", "Security", "CRITICAL", "System audit policy changed")
@@ -140,14 +156,32 @@ _reg(5010, "Microsoft-Windows-Windows Defender/Operational",
 # ── Software ──
 # Note: 7040 (service start type changed) excluded — BITS service alone generates 20+/day
 # Note: 1033/1034 (MSI completed) excluded — duplicates 11707/11724
-_reg(7045, "System",      "Software", "WARNING", "Service installed")
-_reg(11707, "Application", "Software", "INFO",    "Application installed")
-_reg(11724, "Application", "Software", "WARNING", "Application removed")
+_reg(7045, "System",      "Software", "WARNING", "Service installed", provider="Service Control Manager")
+_reg(11707, "Application", "Software", "INFO",    "Application installed", provider="MsiInstaller")
+_reg(11724, "Application", "Software", "WARNING", "Application removed", provider="MsiInstaller")
 
 # Group by log source for efficient querying
-EVENTS_BY_LOG: Dict[str, List[int]] = {}
-for eid, edef in EVENT_DEFS.items():
-    EVENTS_BY_LOG.setdefault(edef.log, []).append(eid)
+EVENTS_BY_LOG: Dict[str, List[EventDef]] = {}
+for _def in EVENT_DEFS:
+    EVENTS_BY_LOG.setdefault(_def.log, []).append(_def)
+
+MAX_PER_LOG = 500  # newest events read from one log at a time
+
+
+def find_event_def(log_name: str, event_id: int, provider: str) -> Optional[EventDef]:
+    """Return what an event means, or None when this app does not track it."""
+    return next((d for d in EVENTS_BY_LOG.get(log_name, ())
+                 if d.event_id == event_id and d.provider in ("", provider)), None)
+
+
+def event_condition(defs: Iterable[EventDef]) -> str:
+    """Return the XPath condition that matches exactly these events."""
+    by_provider: Dict[str, List[str]] = defaultdict(list)
+    for d in defs:
+        by_provider[d.provider].append(f"EventID={d.event_id}")
+    parts = [f"(Provider[@Name='{name}'] and ({' or '.join(ids)}))" if name else f"({' or '.join(ids)})"
+             for name, ids in by_provider.items()]
+    return f"({' or '.join(parts)})"
 
 ALL_CATEGORIES = ["Account", "Logon", "Device", "System", "Security", "Software"]
 
@@ -164,40 +198,99 @@ CATEGORY_ICONS = {
 # Utilities
 # ─────────────────────────────────────────────
 
-def safe_run(cmd: List[str], timeout: int = 15) -> Tuple[int, str, str]:
-    try:
-        cp = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
-                            timeout=timeout, shell=False, creationflags=_CNW)
-        return cp.returncode, cp.stdout, cp.stderr
-    except (subprocess.SubprocessError, OSError, ValueError) as e:
-        return 1, "", str(e)
-
 def now_ts() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-def is_admin() -> bool:
-    try:
-        import ctypes
-        return ctypes.windll.shell32.IsUserAnAdmin() != 0
-    except (ImportError, OSError, AttributeError):
-        return False
 
-def fmt_time(dt_str: str) -> str:
-    """Parse ISO timestamp from event XML and return readable format."""
+def fmt_time(utc_text: str) -> str:
+    """Return the time of an event on this PC's clock. The log keeps UTC."""
     try:
-        # Handle both formats: 2026-03-30T12:00:00.000Z and 2026-03-30T12:00:00.0000000Z
-        dt_str = dt_str.rstrip('Z')
-        if '.' in dt_str:
-            # Truncate fractional seconds to 6 digits max
-            parts = dt_str.split('.')
-            frac = parts[1][:6]
-            dt_str = f"{parts[0]}.{frac}"
-            dt = datetime.strptime(dt_str, "%Y-%m-%dT%H:%M:%S.%f")
-        else:
-            dt = datetime.strptime(dt_str, "%Y-%m-%dT%H:%M:%S")
-        return dt.strftime("%Y-%m-%d %H:%M:%S")
-    except (ValueError, AttributeError, IndexError):
-        return dt_str[:19] if len(dt_str) >= 19 else dt_str
+        moment = datetime.fromisoformat(utc_text[:19]).replace(tzinfo=timezone.utc)
+        return moment.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return utc_text[:19]
+
+
+def utc_text(moment: datetime) -> str:
+    """Return a time the way the event log writes it."""
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z"
+
+
+@dataclass(frozen=True)
+class DeviceUse:
+    """One program's entry in Windows' camera or microphone history."""
+
+    app: str
+    path: str                  # "" for a Store app
+    start: Optional[datetime]
+    stop: Optional[datetime]   # None: Windows never wrote an end
+
+
+def _duration(seconds: float) -> str:
+    """Return a length of time such as ``40 s``, ``12 min`` or ``3.5 h``."""
+    if seconds < 90:
+        return f"{max(0, seconds):.0f} s"
+    return f"{seconds / 60:.0f} min" if seconds < 5400 else f"{seconds / 3600:.1f} h"
+
+
+def newest_per_program(uses: Iterable[DeviceUse]) -> List[DeviceUse]:
+    """Keep the newest use of each program; *uses* must start with the newest.
+
+    Some programs, such as Discord, get a new folder with every update, and
+    Windows lists each of them.
+    """
+    newest: Dict[Tuple[str, str], DeviceUse] = {}
+    for use in uses:
+        newest.setdefault((use.app.lower(), re.sub(r"[\d.]+", "#", use.path.lower())), use)
+    return list(newest.values())
+
+
+def use_is_live(use: DeviceUse, running: Set[str], booted: datetime) -> bool:
+    """True when the program really uses the device now.
+
+    An entry without an end alone proves nothing: a crash or a power cut leaves
+    one behind for years. The program must also run, and since the last start.
+    """
+    if use.start is None or use.stop is not None or use.start < booted:
+        return False
+    if use.path:
+        return use.path.lower() in running
+    name, _, publisher = use.app.lower().partition("_")
+    return any(f"\\windowsapps\\{name}_" in exe and f"__{publisher}\\" in exe for exe in running)
+
+
+def lock_minutes(screen: Dict[str, Any], policy: Dict[str, Any]) -> int:
+    """Return after how many idle minutes this PC locks itself, 0 for never.
+
+    Windows locks through a screen saver only when one is chosen, switched on
+    and asks for the password. A time-out alone does nothing.
+    """
+    def number(value: Any) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 0
+
+    times = [number(policy.get("InactivityTimeoutSecs"))]
+    if (screen.get("SCRNSAVE.EXE") and str(screen.get("ScreenSaveActive")) == "1"
+            and str(screen.get("ScreenSaverIsSecure")) == "1"):
+        times.append(number(screen.get("ScreenSaveTimeOut")))
+    working = [seconds for seconds in times if seconds > 0]
+    return max(1, round(min(working) / 60)) if working else 0
+
+
+def spy_summary(findings: List[Dict]) -> Tuple[str, str]:
+    """Return the headline of a spy check and its severity."""
+    count = lambda severity: sum(1 for f in findings if f["severity"] == severity)  # noqa: E731
+    crits, warns, skipped = count("CRITICAL"), count("WARNING"), count(NOT_CHECKED)
+    missing = f"  {skipped} check{'s' if skipped != 1 else ''} could not run." if skipped else ""
+    if crits:
+        return f"⚠ {crits} serious finding{'s' if crits != 1 else ''}.{missing}", "CRITICAL"
+    if warns:
+        return f"⚠ {warns} thing{'s' if warns != 1 else ''} to look at.{missing}", "WARNING"
+    if skipped:
+        return f"Nothing bad found, but{missing.lower()[1:]}", NOT_CHECKED
+    return "✓ Nothing bad found", "INFO"
 
 
 # ─────────────────────────────────────────────
@@ -218,6 +311,7 @@ class ParsedEvent:
     user: str = ""
     raw_xml: str = ""
     parsed_data: Dict = field(default_factory=dict)  # all extracted key-value pairs
+    record_id: str = ""    # the event's number in its log
 
     def sort_key(self):
         return self.timestamp_raw
@@ -230,89 +324,61 @@ class ParsedEvent:
 class ActivityMonitorEngine:
     def __init__(self):
         self._admin = is_admin()
-        self._last_seen: Dict[str, str] = {}  # log -> last timestamp seen
+        self._last_seen: Dict[str, str] = {}   # log -> time of the newest live event
+        self._shown: Dict[str, Set[str]] = {}  # log -> record numbers of the last live answer
 
-    def query_events(self, hours: int = 24, categories: Optional[Set[str]] = None,
-                     callback=None) -> List[ParsedEvent]:
-        """Query historical events from the last N hours."""
-        if categories is None:
-            categories = set(ALL_CATEGORIES)
-
-        # Calculate time filter
-        since = datetime.utcnow() - timedelta(hours=hours)
-        time_filter = since.strftime("%Y-%m-%dT%H:%M:%S.000Z")
-
-        all_events = []
-        total_logs = len(EVENTS_BY_LOG)
-
-        for idx, (log, event_ids) in enumerate(EVENTS_BY_LOG.items()):
+    def query_events(self, hours: int = 24, callback=None) -> Tuple[List[ParsedEvent], List[str]]:
+        """Return the events of the last *hours* hours, and what could not be read."""
+        since = utc_text(datetime.now() - timedelta(hours=hours))
+        all_events: List[ParsedEvent] = []
+        problems: List[str] = []
+        for log_name, defs in EVENTS_BY_LOG.items():
             if callback:
-                callback(f"Querying {log}...", idx / total_logs)
-
-            # Filter event IDs to only requested categories
-            filtered_ids = [eid for eid in event_ids
-                           if EVENT_DEFS[eid].category in categories]
-            if not filtered_ids:
+                callback(f"Reading {log_name.split('/')[0].rsplit('-', 1)[-1]}...")
+            try:
+                events, full = self._query_log(log_name, defs, since)
+            except CannotCheck as exc:
+                problems.append(f"{log_name}: {exc}")
                 continue
-
-            # Skip Security log if not admin
-            if log == "Security" and not self._admin:
-                continue
-
-            events = self._query_log(log, filtered_ids, time_filter)
+            if full:
+                problems.append(f"{log_name}: only the newest {MAX_PER_LOG} events")
             all_events.extend(events)
 
-        # Sort by timestamp descending (newest first)
         all_events.sort(key=lambda e: e.timestamp_raw, reverse=True)
+        return self._aggregate_events(all_events), problems
 
-        # Aggregate repeated events (same event_id within 5 minutes)
-        all_events = self._aggregate_events(all_events)
-
-        if callback:
-            callback(f"Done — {len(all_events)} events found", 1.0)
-
-        return all_events
-
-    def query_new_events(self, categories: Optional[Set[str]] = None) -> List[ParsedEvent]:
-        """Query events newer than last seen. For live monitoring."""
-        if categories is None:
-            categories = set(ALL_CATEGORIES)
-
-        all_events = []
-
-        for log, event_ids in EVENTS_BY_LOG.items():
-            filtered_ids = [eid for eid in event_ids
-                           if EVENT_DEFS[eid].category in categories]
-            if not filtered_ids:
+    def query_new_events(self) -> List[ParsedEvent]:
+        """Return the events since the last call, each one once. For live monitoring."""
+        all_events: List[ParsedEvent] = []
+        for log_name, defs in EVENTS_BY_LOG.items():
+            if log_name == "Security" and not self._admin:
+                continue  # the banner says so
+            asked_at = utc_text(datetime.now())
+            since = self._last_seen.get(log_name) or utc_text(datetime.now() - timedelta(seconds=60))
+            try:
+                events, _full = self._query_log(log_name, defs, since)
+            except CannotCheck as exc:
+                log.warning("live check of %s: %s", log_name, exc)
                 continue
-
-            if log == "Security" and not self._admin:
-                continue
-
-            # Use last seen timestamp or last 60 seconds
-            last = self._last_seen.get(log)
-            if not last:
-                since = datetime.utcnow() - timedelta(seconds=60)
-                last = since.strftime("%Y-%m-%dT%H:%M:%S.000Z")
-
-            events = self._query_log(log, filtered_ids, last)
-
-            # Update last seen
+            # The answer starts with the newest events of last time, because the
+            # search includes their exact time. Record numbers tell them apart.
+            shown = self._shown.get(log_name, set())
+            all_events.extend(e for e in events if e.record_id not in shown)
             if events:
-                newest = max(e.timestamp_raw for e in events)
-                # Add 1ms to avoid re-fetching the same event
-                self._last_seen[log] = newest
-            elif log not in self._last_seen:
-                self._last_seen[log] = datetime.utcnow().strftime(
-                    "%Y-%m-%dT%H:%M:%S.000Z")
-
-            all_events.extend(events)
+                self._last_seen[log_name] = max(e.timestamp_raw for e in events)
+                self._shown[log_name] = {e.record_id for e in events}
+            elif log_name not in self._last_seen:
+                self._last_seen[log_name] = asked_at
 
         all_events.sort(key=lambda e: e.timestamp_raw, reverse=True)
         return all_events
 
     def _aggregate_events(self, events: List[ParsedEvent]) -> List[ParsedEvent]:
-        """Collapse repeated events of the same type within 5 minutes into one entry."""
+        """Collapse repeats within 5 minutes into one entry.
+
+        Only the same event with the same details counts as a repeat. Otherwise
+        a second new service would hide behind the first one.
+        """
         if not events:
             return events
 
@@ -325,7 +391,7 @@ class ActivityMonitorEngine:
             j = i + 1
             while j < len(events):
                 other = events[j]
-                if other.event_id != e.event_id:
+                if (other.event_id, other.title, other.details) != (e.event_id, e.title, e.details):
                     break
                 # Check if within 5 minutes
                 try:
@@ -358,6 +424,8 @@ class ActivityMonitorEngine:
                     computer=e.computer,
                     user=e.user,
                     raw_xml=e.raw_xml,
+                    parsed_data=e.parsed_data,
+                    record_id=e.record_id,
                 )
                 aggregated.append(agg)
             else:
@@ -366,49 +434,28 @@ class ActivityMonitorEngine:
 
         return aggregated
 
-    def _query_log(self, log: str, event_ids: List[int],
-                   time_filter: str) -> List[ParsedEvent]:
-        """Query a specific event log for specific event IDs since a timestamp."""
-        events = []
+    def _query_log(self, log_name: str, defs: Iterable[EventDef],
+                   since: str) -> Tuple[List[ParsedEvent], bool]:
+        """Return the events of one log since a UTC time, and whether there are more.
 
-        # Build XPath query for multiple event IDs
-        id_conditions = " or ".join(f"EventID={eid}" for eid in event_ids)
-        xpath = f"*[System[({id_conditions}) and TimeCreated[@SystemTime>='{time_filter}']]]"
-
-        try:
-            rc, out, err = safe_run([
-                "wevtutil", "qe", log,
-                f"/q:{xpath}",
-                "/f:xml",
-                "/rd:true",  # reverse direction (newest first)
-                "/c:500",    # cap at 500 per log
-            ], timeout=20)
-
-            if rc != 0 or not out.strip():
-                return events
-
-            # Parse XML events — wevtutil outputs multiple <Event> elements
-            # Wrap in root to make valid XML
-            xml_str = f"<Events>{out}</Events>"
+        Raises:
+            CannotCheck: The log could not be read.
+        """
+        out = read_events(log_name, f"{event_condition(defs)} and TimeCreated[@SystemTime>='{since}']",
+                          limit=MAX_PER_LOG)
+        ns = {"e": "http://schemas.microsoft.com/win/2004/08/events/event"}
+        chunks = re.findall(r"<Event\s.*?</Event>", out, re.S)
+        events: List[ParsedEvent] = []
+        for chunk in chunks:  # one by one, so a damaged event costs only itself
             try:
-                root = ET.fromstring(xml_str)
+                parsed = self._parse_event_xml(ET.fromstring(chunk), ns, log_name)
             except ET.ParseError:
-                # Try parsing individual events
-                return self._parse_events_fallback(out, event_ids)
+                continue
+            if parsed:
+                events.append(parsed)
+        return events, len(chunks) >= MAX_PER_LOG
 
-            ns = {"e": "http://schemas.microsoft.com/win/2004/08/events/event"}
-
-            for event_elem in root.findall(".//e:Event", ns):
-                parsed = self._parse_event_xml(event_elem, ns)
-                if parsed:
-                    events.append(parsed)
-
-        except (AttributeError, ValueError, TypeError):
-            pass
-
-        return events
-
-    def _parse_event_xml(self, event_elem, ns) -> Optional[ParsedEvent]:
+    def _parse_event_xml(self, event_elem, ns, log_name: str) -> Optional[ParsedEvent]:
         """Parse a single Event XML element into a ParsedEvent."""
         try:
             sys_elem = event_elem.find("e:System", ns)
@@ -418,10 +465,10 @@ class ActivityMonitorEngine:
             eid_elem = sys_elem.find("e:EventID", ns)
             eid = int(eid_elem.text) if eid_elem is not None and eid_elem.text else 0
 
-            if eid not in EVENT_DEFS:
+            provider = sys_elem.find("e:Provider", ns)
+            edef = find_event_def(log_name, eid, provider.get("Name", "") if provider is not None else "")
+            if edef is None:
                 return None
-
-            edef = EVENT_DEFS[eid]
 
             # Timestamp
             tc_elem = sys_elem.find("e:TimeCreated", ns)
@@ -432,7 +479,8 @@ class ActivityMonitorEngine:
             computer = comp_elem.text if comp_elem is not None and comp_elem.text else ""
 
             # Extract event data
-            details, parsed_data = self._extract_details(event_elem, ns, eid)
+            details, parsed_data = self._extract_details(event_elem, ns, edef)
+            record = sys_elem.find("e:EventRecordID", ns)
             user = self._extract_user(event_elem, ns)
 
             # Raw XML for detail popup
@@ -458,6 +506,7 @@ class ActivityMonitorEngine:
                 user=user,
                 raw_xml=raw,
                 parsed_data=parsed_data,
+                record_id=record.text if record is not None and record.text else ts_raw,
             )
         except (AttributeError, ValueError, KeyError):
             return None
@@ -481,6 +530,10 @@ class ActivityMonitorEngine:
             if subject_user.endswith("$") and target_user == subject_user:
                 return True
 
+        # Restore points show up as new "devices"
+        if eid in (400, 420) and "volumesnapshot" in data.get("DeviceInstanceId", "").lower():
+            return True
+
         # 4624/4625: Filter service/system logons (type 5 = service, type 0 = system)
         if eid in (4624, 4625):
             logon_type = data.get("LogonType", "")
@@ -502,19 +555,19 @@ class ActivityMonitorEngine:
 
         return False
 
-    def _extract_details(self, event_elem, ns, eid: int) -> Tuple[str, Dict]:
+    def _extract_details(self, event_elem, ns, edef: EventDef) -> Tuple[str, Dict]:
         """Extract meaningful details from event data fields."""
-        data_elems = event_elem.findall(".//e:EventData/e:Data", ns)
-        if not data_elems:
-            # Try UserData
-            data_elems = event_elem.findall(".//{http://schemas.microsoft.com/win/2004/08/events/event}UserData//*")
-
+        eid = edef.event_id
         data = {}
-        for d in data_elems:
-            name = d.get("Name", "")
-            value = d.text or ""
-            if name and value.strip():
-                data[name] = value.strip()
+        for number, d in enumerate(event_elem.findall(".//e:EventData/e:Data", ns), 1):
+            # Older programs write their fields without names.
+            if d.text and d.text.strip() and d.text.strip() != "(NULL)":
+                data[d.get("Name") or f"Data{number}"] = d.text.strip()
+        user_data = event_elem.find("e:UserData", ns)
+        if user_data is not None:  # here the tag is the name: cleared logs, remote desktop
+            for d in user_data.iter():
+                if d.text and d.text.strip():
+                    data[d.tag.rsplit("}", 1)[-1]] = d.text.strip()
 
         # Build meaningful detail string based on event type
         parts = []
@@ -566,9 +619,15 @@ class ActivityMonitorEngine:
 
         elif eid in (11707, 11724, 1033, 1034):
             # Software install/remove
-            product = data.get("Product", data.get("ProductName", ""))
-            if product:
-                parts.append(f"Product: {product}")
+            message = data.get("Data1", "")  # "Product: Name -- Installation completed successfully."
+            if message:
+                parts.append(message.split(" -- ")[0])
+
+        elif eid == 1102:
+            parts.append(f"By: {data.get('SubjectUserName', 'unknown')}")
+
+        elif edef.provider.endswith("WHEA-Logger"):
+            parts.append(edef.description)
 
         elif eid == 19:
             # Windows Update
@@ -601,17 +660,16 @@ class ActivityMonitorEngine:
             if group:
                 parts.append(f"Group: {group}")
 
-        elif eid in (6416, 20001, 20003, 400, 410):
+        elif eid in (6416, 20001, 20003, 400, 420):
             # Device events
             desc = data.get("DeviceDescription", "")
             class_name = data.get("ClassName", "")
-            device_id = data.get("DeviceId", data.get("DeviceInstanceId", ""))
+            device_id = data.get("DeviceId") or data.get("DeviceInstanceId") or data.get("DeviceInstanceID") or ""
             if desc:
                 parts.append(f"Device: {desc}")
             elif device_id:
-                # Extract friendly name from device ID
-                short_id = device_id.split("\\")[-1] if "\\" in device_id else device_id
-                parts.append(f"Device: {short_id}")
+                # "USB\\VID_046D&PID_C08B\\6&2f3" - the last part is only a serial number
+                parts.append("Device: " + " ".join(device_id.split("\\")[:2]))
             if class_name:
                 # Map class names to friendly descriptions
                 class_friendly = {
@@ -648,7 +706,7 @@ class ActivityMonitorEngine:
                 if v and v != "-":
                     parts.append(f"{k}: {v[:100]}")
 
-        detail_str = " | ".join(parts) if parts else EVENT_DEFS.get(eid, EventDef(0, "", "", "", "")).description
+        detail_str = " | ".join(parts) if parts else edef.description
         return detail_str, data
 
     def _extract_user(self, event_elem, ns) -> str:
@@ -660,221 +718,158 @@ class ActivityMonitorEngine:
                 return d.text.strip()
         return ""
 
-    def _parse_events_fallback(self, raw: str, event_ids: List[int]) -> List[ParsedEvent]:
-        """Fallback parser when XML is malformed."""
-        events = []
-        ns = {"e": "http://schemas.microsoft.com/win/2004/08/events/event"}
-        # Split by <Event and try each one
-        chunks = re.split(r'(?=<Event\s)', raw)
-        for chunk in chunks:
-            chunk = chunk.strip()
-            if not chunk.startswith("<Event"):
-                continue
-            try:
-                elem = ET.fromstring(chunk)
-                parsed = self._parse_event_xml(elem, ns)
-                if parsed:
-                    events.append(parsed)
-            except (ET.ParseError, AttributeError, ValueError):
-                continue
-        return events
-
     def get_user_accounts(self) -> List[Dict]:
-        """Get all local user accounts with details."""
-        accounts = []
+        """Return all local accounts with their details.
+
+        Raises:
+            CannotCheck: The accounts could not be read.
+        """
+        found, unread = local_accounts()
+        extra: Dict[str, Dict] = {}
         try:
-            rc, out, _ = safe_run([
-                "powershell", "-NoProfile", "-Command",
-                "Get-LocalUser | Select-Object Name, Enabled, LastLogon, "
-                "PasswordLastSet, Description, SID, "
-                "@{N='Created';E={$_.PrincipalSource}} | ConvertTo-Json -Depth 2"
-            ], timeout=10)
-            if rc == 0 and out.strip():
-                data = json.loads(out)
-                if isinstance(data, dict):
-                    data = [data]
-                for u in data:
-                    accounts.append({
-                        "name": u.get("Name", ""),
-                        "enabled": u.get("Enabled", False),
-                        "last_logon": u.get("LastLogon", ""),
-                        "password_set": u.get("PasswordLastSet", ""),
-                        "description": u.get("Description", ""),
-                        "sid": str(u.get("SID", {}).get("Value", "")) if isinstance(u.get("SID"), dict) else str(u.get("SID", "")),
-                    })
-        except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
-            pass
+            _code, out, _errors = run_text(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                "$f='yyyy-MM-dd HH:mm'; Get-LocalUser | ForEach-Object { [pscustomobject]@{Name=$_.Name; "
+                "SID=$_.SID.Value; Description=$_.Description; "
+                "Password=$(if ($_.PasswordLastSet) { $_.PasswordLastSet.ToString($f) }); "
+                "Logon=$(if ($_.LastLogon) { $_.LastLogon.ToString($f) })} } | ConvertTo-Json"], timeout=30)
+            rows = json.loads(out)
+            extra = {row["Name"].lower(): row for row in (rows if isinstance(rows, list) else [rows])}
+        except (CannotCheck, ValueError, KeyError, TypeError, AttributeError) as exc:
+            log.warning("no SIDs and descriptions: %s", exc)
 
-        # Enrich with net user details (creation date, groups)
-        for acc in accounts:
-            try:
-                rc, out, _ = safe_run(["net", "user", acc["name"]], timeout=5)
-                if rc == 0:
-                    for line in out.splitlines():
-                        line = line.strip()
-                        if line.startswith("Full Name"):
-                            acc["full_name"] = line.split(None, 2)[-1].strip() if len(line.split(None, 2)) > 2 else ""
-                        elif line.startswith("Account active"):
-                            acc["active_str"] = line.split(None, 2)[-1].strip()
-                        elif "Password last set" in line:
-                            acc["password_last_set_str"] = line.split(None, 3)[-1].strip() if len(line.split(None, 3)) > 3 else ""
-                        elif "Last logon" in line:
-                            acc["last_logon_str"] = line.split(None, 2)[-1].strip() if len(line.split(None, 2)) > 2 else ""
-                        elif "Local Group" in line:
-                            groups = re.findall(r'\*(\S+)', line)
-                            acc["groups"] = groups
-                        elif "Account expires" in line:
-                            acc["expires"] = line.split(None, 2)[-1].strip() if len(line.split(None, 2)) > 2 else ""
-            except (IndexError, ValueError, AttributeError):
-                pass
-
-            # SID analysis: SID-1001 = first user created during setup
-            sid = acc.get("sid", "")
-            rid = sid.split("-")[-1] if sid else ""
-            if rid.isdigit():
-                rid_int = int(rid)
-                if rid_int == 500:
-                    acc["sid_note"] = "Built-in Administrator"
-                elif rid_int == 501:
-                    acc["sid_note"] = "Built-in Guest"
-                elif rid_int == 503:
-                    acc["sid_note"] = "DefaultAccount (system)"
-                elif rid_int == 504:
-                    acc["sid_note"] = "WDAGUtilityAccount (Defender)"
-                elif rid_int == 1001:
-                    acc["sid_note"] = "First user created during Windows setup"
-                elif rid_int > 1001:
-                    acc["sid_note"] = "Created after initial setup (added later)"
-                else:
-                    acc["sid_note"] = ""
-            else:
-                acc["sid_note"] = ""
-
+        accounts = []
+        for account in found:
+            more = extra.get(account.name.lower(), {})
+            sid = more.get("SID") or ""
+            accounts.append({
+                "name": account.name,
+                "enabled": account.active,
+                "full_name": account.fields.get("Full Name", ""),
+                "last_logon_str": more.get("Logon") or account.fields.get("Last logon", ""),
+                # "net user" is no source for this: without a known date, as for a
+                # Microsoft account, it prints the present time.
+                "password_last_set_str": more.get("Password") or "Windows gives no date",
+                "expires": account.fields.get("Account expires", ""),
+                "groups": list(account.groups),
+                "description": more.get("Description") or account.fields.get("Comment", ""),
+                "sid": sid,
+                "sid_note": self._sid_note(sid),
+            })
+        accounts += [{"name": name, "enabled": False, "description": "Windows gave no details."} for name in unread]
         return accounts
 
-    def get_account_events_all_time(self) -> List[ParsedEvent]:
-        """Query ALL account-related events with no time limit. Requires admin."""
-        if not self._admin:
-            return []
-        account_ids = [e.event_id for e in EVENT_DEFS.values() if e.category == "Account"]
-        return self._query_log("Security", account_ids, "2000-01-01T00:00:00.000Z")
+    @staticmethod
+    def _sid_note(sid: str) -> str:
+        """Explain the last number of an account's SID."""
+        last = sid.rsplit("-", 1)[-1]
+        if not last.isdigit():
+            return ""
+        number = int(last)
+        known = {500: "Built-in Administrator", 501: "Built-in Guest",
+                 503: "DefaultAccount (system)", 504: "WDAGUtilityAccount (Defender)",
+                 1001: "First user created during Windows setup"}
+        return known.get(number, "Created after initial setup (added later)" if number > 1001 else "")
+
+    def get_account_events_all_time(self) -> Tuple[List[ParsedEvent], bool]:
+        """Return all account events the Security log still holds. Needs admin."""
+        defs = [d for d in EVENTS_BY_LOG["Security"] if d.category == "Account"]
+        return self._query_log("Security", defs, "2000-01-01T00:00:00.000Z")
 
     # ── Spy Check ──
 
     def run_spy_check(self) -> List[Dict]:
-        """Run comprehensive spy/intrusion checks. Returns list of findings."""
-        findings = []
+        """Run all spy and intrusion checks.
 
-        # 1. Camera access history
-        findings.extend(self._check_capability_access("webcam", "Camera"))
-
-        # 2. Microphone access history
-        findings.extend(self._check_capability_access("microphone", "Microphone"))
-
-        # 3. Remote access settings
-        findings.extend(self._check_remote_access())
-
-        # 4. Suspicious user accounts
-        findings.extend(self._check_suspicious_accounts())
-
-        # 5. Recent user profile changes
-        findings.extend(self._check_profile_changes())
-
-        # 6. Event log tampering
-        findings.extend(self._check_log_tampering())
-
-        # 7. Suspicious scheduled tasks
-        findings.extend(self._check_suspicious_tasks())
-
-        # 8. Recent remote access tools
-        findings.extend(self._check_remote_tools())
-
-        return findings
-
-    def _check_capability_access(self, capability: str, label: str) -> List[Dict]:
-        """Check Windows Privacy camera/mic access history."""
-        findings = []
-        if not winreg:
-            return findings
-
-        base_path = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\{capability}"
-
-        for hive, hive_name in [(winreg.HKEY_CURRENT_USER, "User"),
-                                 (winreg.HKEY_LOCAL_MACHINE, "System")]:
+        A check that fails gives a "not checked" entry. It never just goes missing.
+        """
+        findings: List[Dict] = []
+        for category, check in (
+                ("Camera", lambda: self._check_capability_access("webcam", "Camera")),
+                ("Microphone", lambda: self._check_capability_access("microphone", "Microphone")),
+                ("Remote Access", self._check_remote_access),
+                ("Remote Access", self._check_remote_tools),
+                ("Accounts", self._check_suspicious_accounts),
+                ("Profile", self._check_auto_lock),
+                ("Log Integrity", self._check_log_cleared),
+                ("Log Integrity", self._check_log_sizes),
+                ("Scheduled Tasks", self._check_suspicious_tasks)):
             try:
-                key = winreg.OpenKey(hive, base_path, 0, winreg.KEY_READ)
-                # Check global allow/deny
-                try:
-                    val, _ = winreg.QueryValueEx(key, "Value")
-                    if val == "Deny":
-                        findings.append({
-                            "category": label,
-                            "severity": "INFO",
-                            "title": f"{label} access is BLOCKED globally",
-                            "detail": f"No apps can access your {capability}. This is safe.",
-                            "icon": "✓",
-                        })
-                except FileNotFoundError:
-                    pass
-
-                # Enumerate apps
-                i = 0
-                while True:
-                    try:
-                        subkey_name = winreg.EnumKey(key, i)
-                        subkey = winreg.OpenKey(key, subkey_name, 0, winreg.KEY_READ)
-                        try:
-                            start_raw, _ = winreg.QueryValueEx(subkey, "LastUsedTimeStart")
-                            stop_raw, _ = winreg.QueryValueEx(subkey, "LastUsedTimeStop")
-
-                            # Convert Windows FILETIME to datetime
-                            start_dt = self._filetime_to_datetime(start_raw)
-                            stop_dt = self._filetime_to_datetime(stop_raw)
-
-                            # Clean up app name
-                            app_name = subkey_name.replace("#", "\\")
-                            # Extract readable name
-                            if "_" in app_name and "." in app_name:
-                                # UWP app — extract base name
-                                parts = app_name.split("_")
-                                app_name = parts[0]
-
-                            start_str = start_dt.strftime("%Y-%m-%d %H:%M:%S") if start_dt else "Unknown"
-                            stop_str = stop_dt.strftime("%Y-%m-%d %H:%M:%S") if stop_dt else "Still active"
-
-                            # Determine if currently active
-                            is_active = stop_raw == 0 or (stop_dt and start_dt and stop_dt < start_dt)
-
-                            severity = "WARNING" if is_active else "INFO"
-                            status = "ACTIVE NOW" if is_active else "Last used"
-
-                            findings.append({
-                                "category": label,
-                                "severity": severity,
-                                "title": f"{app_name} accessed {capability}",
-                                "detail": f"{status}: {start_str} — {stop_str}",
-                                "icon": "🔴" if is_active else "📋",
-                            })
-                        except FileNotFoundError:
-                            pass
-                        winreg.CloseKey(subkey)
-                        i += 1
-                    except OSError:
-                        break
-                winreg.CloseKey(key)
-            except (OSError, PermissionError):
-                pass
-
-        if not any(f["category"] == label for f in findings):
-            findings.append({
-                "category": label,
-                "severity": "INFO",
-                "title": f"No {capability} access history found",
-                "detail": "No apps have accessed this device recently.",
-                "icon": "✓",
-            })
-
+                for finding in check():
+                    findings.append({"category": category, **finding})
+            except CannotCheck as exc:
+                findings.append(self._not_checked(category, str(exc)))
+            except Exception as exc:  # noqa: BLE001 - one broken check must not look like a clean one
+                log.exception("spy check %s failed", category)
+                findings.append(self._not_checked(category, f"{type(exc).__name__}: {exc}"))
         return findings
+
+    @staticmethod
+    def _not_checked(category: str, why: str) -> Dict:
+        return {"category": category, "severity": NOT_CHECKED, "icon": "?",
+                "title": "Not checked", "detail": why}
+
+    @staticmethod
+    def _entry(severity: str, title: str, detail: str = "") -> Dict:
+        return {"severity": severity, "title": title, "detail": detail,
+                "icon": "✓" if severity == "INFO" else "⚠"}
+
+    def _device_uses(self, capability: str) -> List[DeviceUse]:
+        """Read Windows' list of programs that used the camera or microphone.
+
+        Store apps are directly below the key. Desktop programs, which are most
+        of them, are one level deeper in "NonPackaged".
+        """
+        base = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\{capability}"
+        uses: List[DeviceUse] = []
+        names = registry_subkeys(winreg.HKEY_CURRENT_USER, base)
+        if not names:
+            raise CannotCheck("Windows keeps no such list for this user.")
+        desktop = registry_subkeys(winreg.HKEY_CURRENT_USER, base + r"\NonPackaged")
+        for key, app, path in (
+                [(name, name, "") for name in names if name != "NonPackaged"]
+                + [("NonPackaged\\" + name, name.rsplit("#", 1)[-1], name.replace("#", "\\")) for name in desktop]):
+            values = dict(registry_values(winreg.HKEY_CURRENT_USER, f"{base}\\{key}"))
+            start = self._filetime_to_datetime(values.get("LastUsedTimeStart"))
+            if start:  # without it, the program asked but never used the device
+                uses.append(DeviceUse(app, path, start, self._filetime_to_datetime(values.get("LastUsedTimeStop"))))
+        return sorted(uses, key=lambda use: use.start, reverse=True)
+
+    def _check_capability_access(self, capability: str, label: str) -> Iterator[Dict]:
+        """Say who uses the camera or microphone now, and who did last."""
+        uses = self._device_uses(capability)
+        running = {p.exe.lower() for p in list_processes() if p.exe}
+        booted = datetime.fromtimestamp(psutil.boot_time())
+        device = label.lower()
+
+        def name_of(use: DeviceUse) -> str:
+            return use.app if use.path else use.app.split("_")[0] + " (Store app)"
+
+        def when(use: DeviceUse) -> str:
+            start = f"{use.start:%Y-%m-%d %H:%M}"
+            if use.stop is None:
+                return f"Last used: {start}, Windows noted no end"
+            return f"Last used: {start}, for {_duration((use.stop - use.start).total_seconds())}"
+
+        rest: List[DeviceUse] = []
+        for use in uses:
+            if use_is_live(use, running, booted):
+                yield {**self._entry("WARNING", f"{name_of(use)} uses your {device} NOW",
+                                     f"Since {use.start:%Y-%m-%d %H:%M}\n{use.path}".strip()), "icon": "🔴"}
+            elif risky_path(use.path):
+                yield self._entry("WARNING", f"{name_of(use)} used your {device} and lies in a temporary folder",
+                                  f"{when(use)}\n{use.path}")
+            else:
+                rest.append(use)
+        rest = newest_per_program(rest)
+        for use in rest[:10]:
+            yield {**self._entry("INFO", name_of(use), f"{when(use)}\n{use.path}".strip()), "icon": "📋"}
+        if len(rest) > 10:
+            yield {**self._entry("INFO", f"{len(rest) - 10} more programs used the {device} before that",
+                                 ", ".join(name_of(use) for use in rest[10:60])
+                                 + (" ..." if len(rest) > 60 else "")), "icon": "📋"}
+        if not uses:
+            yield self._entry("INFO", f"No program has used the {device}",
+                              "Windows keeps a list of all programs that did. It is empty for this user.")
 
     def _filetime_to_datetime(self, ft) -> Optional[datetime]:
         """Convert Windows FILETIME (100ns intervals since 1601) to datetime."""
@@ -888,334 +883,134 @@ class ActivityMonitorEngine:
         except (ValueError, OSError, OverflowError):
             return None
 
-    def _check_remote_access(self) -> List[Dict]:
-        """Check if remote access is enabled."""
-        findings = []
-        if not winreg:
-            return findings
+    def _check_remote_access(self) -> Iterator[Dict]:
+        """Check the remote control features of Windows."""
+        control = r"SYSTEM\CurrentControlSet\Control"
+        deny = dict(registry_values(winreg.HKEY_LOCAL_MACHINE, control + r"\Terminal Server")).get("fDenyTSConnections")
+        if deny is None:
+            yield self._not_checked("Remote Access", "Windows does not tell whether Remote Desktop is on.")
+        elif deny == 0:
+            yield self._entry("CRITICAL", "Remote Desktop is ON",
+                              "Somebody who knows your password can control this PC over the network.\n"
+                              "Turn it off if you don't use it: Settings → System → Remote Desktop.")
+        else:
+            yield self._entry("INFO", "Remote Desktop is off")
+        if dict(registry_values(winreg.HKEY_LOCAL_MACHINE, control + r"\Remote Assistance")).get("fAllowToGetHelp"):
+            yield self._entry("INFO", "Remote Assistance is allowed",
+                              "This is the normal setting. Somebody can only connect after you invite them.")
 
-        # RDP
-        try:
-            key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
-                r"SYSTEM\CurrentControlSet\Control\Terminal Server", 0, winreg.KEY_READ)
-            deny, _ = winreg.QueryValueEx(key, "fDenyTSConnections")
-            winreg.CloseKey(key)
-            if deny == 0:
-                findings.append({
-                    "category": "Remote Access",
-                    "severity": "CRITICAL",
-                    "title": "Remote Desktop (RDP) is ENABLED",
-                    "detail": "Someone can remotely control this PC if they have credentials.\n"
-                              "Disable: Settings → System → Remote Desktop → Off",
-                    "icon": "⚠",
-                })
+    def _check_remote_tools(self) -> Iterator[Dict]:
+        """Look for programs made to control a PC from outside, each one once."""
+        tools = {"teamviewer": "TeamViewer", "anydesk": "AnyDesk", "rustdesk": "RustDesk",
+                 "vnc": "VNC", "ammyy": "Ammyy Admin", "supremo": "Supremo", "logmein": "LogMeIn",
+                 "splashtop": "Splashtop", "remotepc": "RemotePC"}
+        running: Dict[str, Set[str]] = defaultdict(set)
+        for proc in list_processes():
+            for word, label in tools.items():
+                if word in proc.name.lower():
+                    running[label].add(proc.exe or proc.name)
+        for label, paths in running.items():
+            yield self._entry("WARNING", f"{label} is running",
+                              "It lets somebody control this PC from outside. Fine if you use it, "
+                              "remove it if you don't know it.\n" + "\n".join(sorted(paths)))
+        for key, label in (("TeamViewer", "TeamViewer"), ("AnyDesk", "AnyDesk"),
+                           (r"WOW6432Node\TeamViewer", "TeamViewer")):
+            path = rf"SOFTWARE\{key}"
+            if label not in running and (registry_subkeys(winreg.HKEY_LOCAL_MACHINE, path)
+                                         or registry_values(winreg.HKEY_LOCAL_MACHINE, path)):
+                running[label].add(path)  # both TeamViewer keys: say it once
+                yield self._entry("WARNING", f"{label} is installed, but not running",
+                                  "It lets somebody control this PC from outside. Remove it if you don't use it.")
+
+    def _check_suspicious_accounts(self) -> Iterator[Dict]:
+        """Look for administrator accounts nobody knows."""
+        accounts, unread = local_accounts()
+        known = {"christophoros", "chrpa", os.environ.get("USERNAME", "").lower()}
+        strange = [a for a in accounts if a.active and a.is_admin and a.name.lower() not in known]
+        for account in strange:
+            if account.name.lower() == "administrator":
+                yield self._entry("WARNING", "The built-in Administrator account is ON",
+                                  "Attackers try this account first, because every PC has it.\n"
+                                  "Turn it off if you don't use it: net user Administrator /active:no")
             else:
-                findings.append({
-                    "category": "Remote Access",
-                    "severity": "INFO",
-                    "title": "Remote Desktop is disabled",
-                    "detail": "RDP is off. No one can remote desktop into this PC.",
-                    "icon": "✓",
-                })
-        except OSError:
-            pass
+                yield self._entry("CRITICAL", f"Unknown administrator account: {account.name}",
+                                  "It can change everything on this PC. An attacker creates one to come back later.\n"
+                                  f"Last login: {account.fields.get('Last logon', 'unknown')}")
+        if not strange:
+            yield self._entry("INFO", "No unknown administrator account",
+                              "Active administrators: " + ", ".join(a.name for a in accounts if a.active and a.is_admin))
+        if unread:
+            raise CannotCheck(f"Windows gave no details for: {', '.join(unread)}")
 
-        # Remote Assistance
-        try:
-            key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
-                r"SYSTEM\CurrentControlSet\Control\Remote Assistance", 0, winreg.KEY_READ)
-            allow, _ = winreg.QueryValueEx(key, "fAllowToGetHelp")
-            winreg.CloseKey(key)
-            if allow:
-                findings.append({
-                    "category": "Remote Access",
-                    "severity": "WARNING",
-                    "title": "Remote Assistance is ENABLED",
-                    "detail": "Someone could send a remote assistance invitation.\n"
-                              "Disable: System Properties → Remote → uncheck 'Allow Remote Assistance'",
-                    "icon": "⚠",
-                })
-        except OSError:
-            pass
+    def _check_auto_lock(self) -> Iterator[Dict]:
+        """Check whether this PC locks itself when nobody uses it."""
+        screen = dict(registry_values(winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop"))
+        policy = dict(registry_values(winreg.HKEY_LOCAL_MACHINE,
+                                      r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"))
+        minutes = lock_minutes(screen, policy)
+        if minutes == 0:
+            yield self._entry("WARNING", "This PC does not lock itself while it is awake",
+                              "Everybody can use it when you walk away. Press Win+L, or set a screen saver "
+                              "with \"On resume, display logon screen\".")
+        elif minutes > 15:
+            yield self._entry("WARNING", f"This PC locks itself only after {minutes} minutes",
+                              "Five to fifteen minutes is safer.")
+        else:
+            yield self._entry("INFO", f"This PC locks itself after {minutes} minutes")
 
-        # Check for remote access software running
-        if psutil:
-            remote_tools = {
-                "teamviewer": "TeamViewer",
-                "anydesk": "AnyDesk",
-                "rustdesk": "RustDesk",
-                "vnc": "VNC Server",
-                "ammyy": "Ammyy Admin",
-                "supremo": "Supremo",
-                "logmein": "LogMeIn",
-                "splashtop": "Splashtop",
-                "remotepc": "RemotePC",
-            }
-            for proc in psutil.process_iter(['name', 'exe']):
-                try:
-                    pname = proc.info['name'].lower()
-                    for key, label in remote_tools.items():
-                        if key in pname:
-                            findings.append({
-                                "category": "Remote Access",
-                                "severity": "WARNING",
-                                "title": f"{label} is RUNNING",
-                                "detail": f"Process: {proc.info['name']}\n"
-                                          f"Path: {proc.info.get('exe', 'Unknown')}",
-                                "icon": "⚠",
-                            })
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    continue
+    def _check_log_cleared(self) -> Iterator[Dict]:
+        """Check whether somebody emptied the security log to hide something."""
+        if not self._admin:
+            raise CannotCheck("Whether the security log was cleared: " + NEEDS_ADMIN)
+        defs = [d for d in EVENTS_BY_LOG["Security"] if d.event_id == 1102]
+        events, _full = self._query_log("Security", defs, "2000-01-01T00:00:00.000Z")
+        if not events:
+            yield self._entry("INFO", "The security log was not cleared", "As far back as the log reaches.")
+            return
+        last = events[0]
+        recent = last.timestamp_raw >= utc_text(datetime.now() - timedelta(days=30))
+        yield self._entry(
+            "CRITICAL" if recent else "INFO",
+            f"The security log was cleared on {last.timestamp[:16]}",
+            f"By: {last.parsed_data.get('SubjectUserName', 'unknown')}\n"
+            "Attackers do this to hide what they did. Cleaning tools do it too, "
+            "for example \"Event Logs\" in System Cleaner."
+            + ("" if recent else "\nThis was more than 30 days ago."))
 
-        return findings
+    def _check_log_sizes(self) -> Iterator[Dict]:
+        """Check whether the logs are too small to look back far."""
+        unread = []
+        for name in ("Security", "System", "Application"):
+            _code, out, _errors = run_text(["wevtutil", "gl", name], timeout=10)
+            size = re.search(r"maxSize:\s*(\d+)", out)
+            if not size:
+                unread.append(name)
+            elif int(size.group(1)) <= 21 * 1024 * 1024:
+                yield {**self._entry("WARNING", f"The {name} log is small ({int(size.group(1)) / 1048576:.0f} MB)",
+                                     "Windows deletes the oldest events when it is full, so older traces are gone."),
+                       "fixable": "log_size", "fix_target": name}
+        if unread:
+            raise CannotCheck(f"Size of the {', '.join(unread)} log: {NEEDS_ADMIN}")
 
-    def _check_suspicious_accounts(self) -> List[Dict]:
-        """Check for suspicious user accounts."""
-        findings = []
-        try:
-            rc, out, _ = safe_run(["net", "user"], timeout=10)
-            if rc == 0:
-                lines = out.splitlines()
-                for line in lines:
-                    if line.startswith("---") or line.startswith("User accounts") or \
-                       line.startswith("The command") or not line.strip():
-                        continue
-                    for name in line.split():
-                        name = name.strip()
-                        if not name:
-                            continue
-                        # Check each account
-                        rc2, detail, _ = safe_run(["net", "user", name], timeout=5)
-                        if rc2 != 0:
-                            continue
-                        is_active = "Yes" in [l.split()[-1] for l in detail.splitlines()
-                                              if "Account active" in l]
-                        is_admin = "Administrators" in detail
-
-                        # Flag unknown active admin accounts
-                        if is_active and is_admin and name.lower() not in (
-                            "administrator", "christophoros", "chrpa"):
-                            findings.append({
-                                "category": "Accounts",
-                                "severity": "CRITICAL",
-                                "title": f"Unknown admin account: {name}",
-                                "detail": "This active administrator account is not recognized.\n"
-                                          "Could be created by an attacker for persistent access.",
-                                "icon": "⚠",
-                            })
-        except (IndexError, AttributeError, ValueError):
-            pass
-
-        if not findings:
-            findings.append({
-                "category": "Accounts",
-                "severity": "INFO",
-                "title": "No suspicious accounts found",
-                "detail": "All active admin accounts are recognized.",
-                "icon": "✓",
-            })
-
-        return findings
-
-    def _check_profile_changes(self) -> List[Dict]:
-        """Check for signs someone modified user profile/desktop."""
-        findings = []
-        if not winreg:
-            return findings
-
-        # Wallpaper source check
-        try:
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                r"Control Panel\Desktop", 0, winreg.KEY_READ)
-            wp, _ = winreg.QueryValueEx(key, "Wallpaper")
-            winreg.CloseKey(key)
-            if wp:
-                findings.append({
-                    "category": "Profile",
-                    "severity": "INFO",
-                    "title": "Current wallpaper",
-                    "detail": wp,
-                    "icon": "🖼",
-                })
-        except OSError:
-            pass
-
-        # Check if screensaver has password protection
-        try:
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                r"Control Panel\Desktop", 0, winreg.KEY_READ)
-            try:
-                ss_secure, _ = winreg.QueryValueEx(key, "ScreenSaverIsSecure")
-                if ss_secure == "0":
-                    findings.append({
-                        "category": "Profile",
-                        "severity": "WARNING",
-                        "title": "Screen saver NOT password-protected",
-                        "detail": "When the screen saver activates, no password is required to unlock.\n"
-                                  "Anyone can access the PC when you step away.",
-                        "icon": "⚠",
-                    })
-            except FileNotFoundError:
-                pass
-            winreg.CloseKey(key)
-        except OSError:
-            pass
-
-        # Check auto-lock timeout
-        try:
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                r"Control Panel\Desktop", 0, winreg.KEY_READ)
-            try:
-                timeout, _ = winreg.QueryValueEx(key, "ScreenSaveTimeOut")
-                timeout_min = int(timeout) // 60 if timeout else 0
-                if timeout_min > 15 or timeout_min == 0:
-                    findings.append({
-                        "category": "Profile",
-                        "severity": "WARNING",
-                        "title": f"Screen auto-lock: {timeout_min} min" if timeout_min else "Screen auto-lock: DISABLED",
-                        "detail": "Long timeout or disabled auto-lock means the PC stays unlocked\n"
-                                  "when you walk away. Recommended: 5 minutes or less.",
-                        "icon": "⚠",
-                    })
-            except FileNotFoundError:
-                findings.append({
-                    "category": "Profile",
-                    "severity": "WARNING",
-                    "title": "Screen auto-lock: NOT CONFIGURED",
-                    "detail": "No screen timeout is set. PC won't auto-lock when idle.",
-                    "icon": "⚠",
-                })
-            winreg.CloseKey(key)
-        except OSError:
-            pass
-
-        return findings
-
-    def _check_log_tampering(self) -> List[Dict]:
-        """Check if event logs show signs of tampering."""
-        findings = []
-
-        # Check if Security log was recently cleared (Event 1102)
-        if self._admin:
-            events = self._query_log("Security", [1102], "2000-01-01T00:00:00.000Z")
-            if events:
-                # Extract who cleared it
-                last = events[0]
-                who = last.parsed_data.get("SubjectUserName", "Unknown")
-                sid = last.parsed_data.get("SubjectUserSid", "")
-                detail = f"Someone cleared the Windows Security audit log.\n" \
-                         f"Last cleared: {last.timestamp}\n" \
-                         f"Cleared by: {who} (SID: {sid})\n"
-                # Check if it was a known user
-                if who.endswith("$"):
-                    detail += "This was done by the SYSTEM account (unusual — investigate)."
-                else:
-                    detail += f"This was done by user '{who}'."
-                findings.append({
-                    "category": "Log Integrity",
-                    "severity": "CRITICAL",
-                    "title": f"Security log was CLEARED ({len(events)} times) — by {who}",
-                    "detail": detail,
-                    "icon": "⚠",
-                })
-            else:
-                findings.append({
-                    "category": "Log Integrity",
-                    "severity": "INFO",
-                    "title": "Security log has NOT been cleared",
-                    "detail": "No evidence of log tampering.",
-                    "icon": "✓",
-                })
-
-        # Check log sizes (too small = events being lost)
-        for log_name in ["Security", "System", "Application"]:
-            try:
-                rc, out, _ = safe_run(["wevtutil", "gl", log_name], timeout=5)
-                if rc == 0:
-                    for line in out.splitlines():
-                        if "maxSize" in line:
-                            max_bytes = int(line.split(":")[-1].strip())
-                            max_mb = max_bytes / (1024 * 1024)
-                            if max_mb <= 20:
-                                findings.append({
-                                    "category": "Log Integrity",
-                                    "severity": "WARNING",
-                                    "title": f"{log_name} log too small ({max_mb:.0f} MB)",
-                                    "detail": f"Default 20 MB only keeps ~3 days of history.\n"
-                                              "Click 'Fix Log Sizes' below to increase to 200 MB (~6-12 months).",
-                                    "icon": "⚠",
-                                    "fixable": "log_size",
-                                    "fix_target": log_name,
-                                })
-            except (ValueError, IndexError, AttributeError):
-                pass
-
-        return findings
-
-    def _check_suspicious_tasks(self) -> List[Dict]:
-        """Check for suspicious scheduled tasks."""
-        findings = []
-        suspicious_paths = [r"\appdata\local\temp", r"\users\public",
-                           r"\programdata", r"\downloads", "cmd.exe /c",
-                           "powershell.exe -e", "powershell.exe -enc"]
-        try:
-            rc, out, _ = safe_run(["schtasks", "/query", "/fo", "CSV", "/v"], timeout=20)
-            if rc == 0 and out.strip():
-                import csv, io
-                reader = csv.DictReader(io.StringIO(out))
-                seen = set()
-                for row in reader:
-                    task_name = row.get("TaskName", "").strip()
-                    task_run = row.get("Task To Run", "").strip()
-                    if not task_name or task_name in seen or task_name == "TaskName":
-                        continue
-                    if "\\Microsoft\\" in task_name:
-                        continue
-                    seen.add(task_name)
-
-                    for susp in suspicious_paths:
-                        if susp.lower() in task_run.lower():
-                            findings.append({
-                                "category": "Scheduled Tasks",
-                                "severity": "WARNING",
-                                "title": f"Suspicious task: {task_name.split(chr(92))[-1]}",
-                                "detail": f"Command: {task_run[:200]}\n"
-                                          "Running from a suspicious location.",
-                                "icon": "⚠",
-                            })
-                            break
-        except (csv.Error, KeyError, AttributeError):
-            pass
-
-        return findings
-
-    def _check_remote_tools(self) -> List[Dict]:
-        """Check for installed remote access tools (not just running)."""
-        findings = []
-        remote_indicators = [
-            (r"SOFTWARE\TeamViewer", "TeamViewer"),
-            (r"SOFTWARE\AnyDesk", "AnyDesk"),
-            (r"SOFTWARE\WOW6432Node\TeamViewer", "TeamViewer (32-bit)"),
-        ]
-        if winreg:
-            for reg_path, name in remote_indicators:
-                try:
-                    key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, reg_path, 0, winreg.KEY_READ)
-                    winreg.CloseKey(key)
-                    findings.append({
-                        "category": "Remote Access",
-                        "severity": "WARNING",
-                        "title": f"{name} is INSTALLED",
-                        "detail": f"Found in registry: HKLM\\{reg_path}\n"
-                                  "If you don't use this, remove it — it allows remote control.",
-                        "icon": "⚠",
-                    })
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    pass
-
-        return findings
+    def _check_suspicious_tasks(self) -> Iterator[Dict]:
+        """Check what the scheduled tasks start."""
+        tasks = scheduled_tasks()
+        clean = True
+        for task in tasks:
+            risky = risky_path(task.command)
+            if not risky and not hides_powershell(task.command):
+                continue
+            clean = False
+            gone = bool(risky) and not os.path.exists(risky)
+            yield self._entry(
+                "CRITICAL" if gone else "WARNING", f"Suspicious task: {task.name}",
+                f"Command: {task.command[:200]}\n"
+                + ("It starts a file in a folder every program can write to." if risky
+                   else "It hides its PowerShell script in encoded form.")
+                + ("\nThat file does not exist now. Any program can put its own file there, "
+                   "and the task will start it." if gone else ""))
+        if clean:
+            yield self._entry("INFO", f"{len(tasks)} scheduled tasks, none suspicious")
 
     def export_events(self, events: List[ParsedEvent], path: str):
         """Export events to JSON."""
@@ -1266,6 +1061,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         self._live_paused = False
         self._live_counter = 0
         self._poll_interval = 5000  # ms
+        self._live_queued = False  # a live check is waiting or running
         self._active_categories: Set[str] = set(ALL_CATEGORIES)
         self._active_severities: Set[str] = {"CRITICAL", "WARNING", "INFO"}
         # Guards _active_categories / _active_severities against UI-toggle
@@ -1273,6 +1069,8 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         self._filter_lock = threading.RLock()
         self._search_text = ""
         self._hist_hours = 24
+        # Table -> row id -> the event that row shows.
+        self._tree_events: Dict[Any, Dict[str, ParsedEvent]] = {}
 
         # Build
         self._apply_tree_style()
@@ -1284,23 +1082,10 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
         # Schedule
         self.after(100, self._process_queue)
-        self.after(500, self._load_historical)
         self.after(2000, self._start_live_poll)
 
     def _apply_tree_style(self):
-        style = ttk.Style()
-        style.theme_use("clam")
-        style.configure("Treeview",
-            background=TREE_BG, foreground=C_WHITE, fieldbackground=TREE_BG,
-            font=("Segoe UI", 9), rowheight=22, borderwidth=0)
-        style.configure("Treeview.Heading",
-            background="#333333", foreground=C_WHITE,
-            font=("Segoe UI", 9, "bold"), borderwidth=1, relief="flat")
-        style.map("Treeview",
-            background=[('selected', '#1f538d')],
-            foreground=[('selected', C_WHITE)])
-        style.map("Treeview.Heading",
-            background=[('active', '#444444')])
+        theme.apply_dark_treeview_style(self)
 
     # ── Build UI ──
 
@@ -1309,14 +1094,17 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
         # Admin banner
         if not self.engine._admin:
-            banner = ctk.CTkFrame(self, fg_color="#442200", height=30)
+            banner = ctk.CTkFrame(self, fg_color=theme.WARN_TINT, height=30)
             banner.pack(fill="x", padx=6, pady=(6, 0))
-            ctk.CTkLabel(banner,
-                text="⚠ Running without admin — Security log events (Account, Logon, Security Policy) are unavailable. Run as Administrator for full access.",
-                font=("Segoe UI", 10), text_color=C_ORANGE).pack(padx=10, pady=4)
+            ctk.CTkButton(banner, text="Run as administrator", width=150, height=24,
+                          command=self._restart_as_admin).pack(side="right", padx=8, pady=4)
+            self._admin_label = ctk.CTkLabel(banner,
+                text="⚠ Logins, account changes and security settings are hidden, because Windows shows them only to an administrator.",
+                font=("Segoe UI", 12), text_color=C_ORANGE)
+            self._admin_label.pack(side="left", padx=10, pady=4)
 
         # Notebook
-        self.nb = ctk.CTkTabview(self)
+        self.nb = ctk.CTkTabview(self, command=self._open_tab)
         self.nb.pack(fill="both", expand=True, padx=6, pady=6)
 
         self.tab_spy = self.nb.add("Spy Check")
@@ -1325,11 +1113,28 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         self.tab_live = self.nb.add("Live Monitor")
         self.tab_settings = self.nb.add("Settings")
 
-        self._build_spy_check()
-        self._build_accounts()
-        self._build_historical()
-        self._build_live()
-        self._build_settings()
+        # A tab is built, and its data loaded, when it is opened for the first time.
+        self._unbuilt_tabs: Dict[str, Callable[[], None]] = {
+            "Spy Check": self._build_spy_check,
+            "User Accounts": self._build_accounts,
+            "Historical Timeline": self._build_historical,
+            "Live Monitor": self._build_live,
+            "Settings": self._build_settings,
+        }
+        self._open_tab()
+
+    def _open_tab(self):
+        """Build the open tab if this is its first time."""
+        build = self._unbuilt_tabs.pop(self.nb.get(), None)
+        if build:
+            build()
+
+    def _restart_as_admin(self):
+        """Open this app again with full rights; this window then closes."""
+        if restart_as_admin(__file__):
+            self.force_stop()
+        else:
+            self._admin_label.configure(text="⚠ Not started as administrator. Logins and account changes stay hidden.")
 
     # ── Category filter builder (shared) ──
 
@@ -1338,33 +1143,33 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         frame = ctk.CTkFrame(parent, fg_color="transparent")
         frame.pack(fill="x", padx=6, pady=(4, 2))
 
-        ctk.CTkLabel(frame, text="Filter:", font=("Segoe UI", 10),
+        ctk.CTkLabel(frame, text="Filter:", font=("Segoe UI", 12),
                      text_color=C_GRAY).pack(side="left", padx=(0, 6))
 
         buttons = {}
         for cat in ALL_CATEGORIES:
             icon = CATEGORY_ICONS.get(cat, "")
             btn = ctk.CTkButton(frame, text=f"{icon} {cat}", width=90, height=26,
-                fg_color="#1f538d", hover_color="#2b6194",
-                font=("Segoe UI", 9),
+                fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER,
+                font=("Segoe UI", 11),
                 command=lambda c=cat: self._toggle_category(c, buttons, on_change))
             btn.pack(side="left", padx=2)
             buttons[cat] = btn
 
         # Severity filter
-        ctk.CTkLabel(frame, text="  Severity:", font=("Segoe UI", 10),
+        ctk.CTkLabel(frame, text="  Severity:", font=("Segoe UI", 12),
                      text_color=C_GRAY).pack(side="left", padx=(10, 4))
 
         self._sev_buttons: Dict[str, ctk.CTkButton] = {}
         sev_configs = [
-            ("CRITICAL", C_RED, "#661111"),
-            ("WARNING", C_ORANGE, "#664400"),
-            ("INFO", C_GRAY, "#333333"),
+            ("CRITICAL", C_RED),
+            ("WARNING", C_ORANGE),
+            ("INFO", C_GRAY),
         ]
-        for sev, active_color, hover in sev_configs:
+        for sev, active_color in sev_configs:
             btn = ctk.CTkButton(frame, text=sev, width=70, height=26,
-                fg_color=active_color, hover_color=hover,
-                font=("Segoe UI", 9),
+                fg_color=active_color, hover_color=active_color,
+                text_color=theme.INK, font=("Segoe UI", 11),
                 command=lambda s=sev: self._toggle_severity(s, on_change))
             btn.pack(side="left", padx=2)
             self._sev_buttons[sev] = btn
@@ -1376,12 +1181,12 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         with self._filter_lock:
             if cat in self._active_categories:
                 self._active_categories.discard(cat)
-                buttons[cat].configure(fg_color="#2a2a2a", text=f"[OFF] {cat}",
-                                        text_color="#555555", border_width=1,
-                                        border_color="#444444")
+                buttons[cat].configure(fg_color=theme.SURFACE, text=f"[OFF] {cat}",
+                                        text_color=theme.TEXT_FAINT, border_width=1,
+                                        border_color=theme.BORDER)
             else:
                 self._active_categories.add(cat)
-                buttons[cat].configure(fg_color="#1f538d", text=f"{icon} {cat}",
+                buttons[cat].configure(fg_color=theme.ACCENT, text=f"{icon} {cat}",
                                         text_color=C_WHITE, border_width=0)
         on_change()
 
@@ -1390,13 +1195,13 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         with self._filter_lock:
             if sev in self._active_severities:
                 self._active_severities.discard(sev)
-                self._sev_buttons[sev].configure(fg_color="#2a2a2a", text=f"[OFF] {sev}",
-                                                  text_color="#555555", border_width=1,
-                                                  border_color="#444444")
+                self._sev_buttons[sev].configure(fg_color=theme.SURFACE, text=f"[OFF] {sev}",
+                                                  text_color=theme.TEXT_FAINT, border_width=1,
+                                                  border_color=theme.BORDER)
             else:
                 self._active_severities.add(sev)
                 self._sev_buttons[sev].configure(fg_color=colors[sev], text=sev,
-                                                  text_color=C_WHITE, border_width=0)
+                                                  text_color=theme.INK, border_width=0)
         on_change()
 
     def _snapshot_filters(self) -> Tuple[frozenset, frozenset]:
@@ -1425,9 +1230,9 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         ctk.CTkLabel(top, text="🔍 Spy & Intrusion Check",
                      font=("Segoe UI", 16, "bold")).pack(side="left")
         ctk.CTkButton(top, text="Run Scan", width=100, height=30,
-                      fg_color="#1f538d", hover_color="#2b6194",
+                      fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER,
                       command=self._run_spy_check).pack(side="right")
-        self._spy_status = ctk.CTkLabel(top, text="", font=("Segoe UI", 10),
+        self._spy_status = ctk.CTkLabel(top, text="", font=("Segoe UI", 12),
                                          text_color=C_GRAY)
         self._spy_status.pack(side="right", padx=10)
 
@@ -1437,17 +1242,17 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
         # Initial message
         ctk.CTkLabel(self._spy_results_frame,
-            text="Click 'Run Scan' to check for:\n\n"
+            text="Checking:\n\n"
                  "  • Camera & Microphone access history (which apps, when)\n"
                  "  • Remote access tools (TeamViewer, AnyDesk, RDP)\n"
                  "  • Suspicious user accounts\n"
                  "  • Screen lock settings\n"
                  "  • Event log tampering\n"
                  "  • Suspicious scheduled tasks",
-            font=("Segoe UI", 11), text_color=C_GRAY,
+            font=("Segoe UI", 12), text_color=C_GRAY,
             justify="left").pack(pady=30, padx=20, anchor="w")
 
-        self.after(500, self._run_spy_check)
+        self.after(300, self._run_spy_check)
 
     def _run_spy_check(self):
         self._spy_status.configure(text="Scanning...")
@@ -1463,24 +1268,20 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                          font=("Segoe UI", 12)).pack(pady=20)
             return
 
+        # Keep the panel off screen while it fills: one layout pass, not hundreds.
+        self._spy_results_frame.pack_forget()
+
         # Count severities
         crits = sum(1 for f in findings if f["severity"] == "CRITICAL")
         warns = sum(1 for f in findings if f["severity"] == "WARNING")
-        infos = sum(1 for f in findings if f["severity"] == "INFO")
+        skipped = sum(1 for f in findings if f["severity"] == NOT_CHECKED)
 
         # Overall status banner
-        if crits > 0:
-            banner_color = "#441111"
-            banner_text = f"⚠ {crits} CRITICAL issue{'s' if crits != 1 else ''} found!"
-            text_color = C_RED
-        elif warns > 0:
-            banner_color = "#332200"
-            banner_text = f"⚠ {warns} warning{'s' if warns != 1 else ''} — review recommended"
-            text_color = C_ORANGE
-        else:
-            banner_color = "#112211"
-            banner_text = "✓ No spy indicators detected"
-            text_color = C_GREEN
+        banner_text, kind = spy_summary(findings)
+        banner_color, text_color = {
+            "CRITICAL": (theme.BAD_TINT, C_RED), "WARNING": (theme.WARN_TINT, C_ORANGE),
+            NOT_CHECKED: (theme.SURFACE, theme.TEXT), "INFO": (theme.GOOD_TINT, C_GREEN),
+        }[kind]
 
         banner = ctk.CTkFrame(self._spy_results_frame, fg_color=banner_color,
                                corner_radius=8)
@@ -1494,7 +1295,11 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
             cat = f["category"]
             categories.setdefault(cat, []).append(f)
 
-        for cat, cat_findings in categories.items():
+        # The worst first: a serious finding must not hide at the bottom.
+        rank = {"CRITICAL": 0, "WARNING": 1, NOT_CHECKED: 2}
+        by_severity = sorted(categories.items(), key=lambda item: min(
+            rank.get(f["severity"], 3) for f in item[1]))
+        for cat, cat_findings in by_severity:
             # Category header
             cat_frame = ctk.CTkFrame(self._spy_results_frame, fg_color=CARD_BG,
                                       corner_radius=8)
@@ -1507,6 +1312,8 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                 status_icon = "🔴"
             elif cat_warns:
                 status_icon = "🟡"
+            elif any(f["severity"] == NOT_CHECKED for f in cat_findings):
+                status_icon = "⚪"
             else:
                 status_icon = "🟢"
 
@@ -1516,25 +1323,20 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                          font=("Segoe UI", 12, "bold")).pack(side="left")
 
             # Findings in this category
-            for finding in cat_findings:
-                row = ctk.CTkFrame(cat_frame, fg_color="transparent")
-                row.pack(fill="x", padx=10, pady=2)
-
+            rows = tk.Frame(cat_frame, bg=CARD_BG)
+            rows.pack(fill="x", padx=10, pady=2)
+            rows.columnconfigure(1, weight=1)
+            for i, finding in enumerate(cat_findings):
                 sev_color = SEV_COLORS.get(finding["severity"], C_WHITE)
                 icon = finding.get("icon", "•")
 
-                ctk.CTkLabel(row, text=icon, font=("Segoe UI", 10),
-                             width=25).pack(side="left")
-                ctk.CTkLabel(row, text=finding["title"],
-                             font=("Segoe UI", 10, "bold"),
-                             text_color=sev_color).pack(side="left", padx=(0, 8))
+                fast_label(rows, icon, 12).grid(row=2 * i, column=0, padx=(4, 8), pady=(6, 0))
+                fast_label(rows, finding["title"], 12, color=sev_color, bold=True
+                           ).grid(row=2 * i, column=1, sticky="w", pady=(6, 0))
 
                 if finding.get("detail"):
-                    detail_row = ctk.CTkFrame(cat_frame, fg_color="transparent")
-                    detail_row.pack(fill="x", padx=(45, 10), pady=(0, 2))
-                    ctk.CTkLabel(detail_row, text=finding["detail"],
-                                 font=("Segoe UI", 9), text_color="#999999",
-                                 wraplength=700, justify="left").pack(anchor="w")
+                    fast_label(rows, finding["detail"], 11, color=theme.TEXT_MUTED, wraplength=700
+                               ).grid(row=2 * i + 1, column=1, sticky="w", padx=(10, 0))
 
             # Pad bottom
             ctk.CTkLabel(cat_frame, text="", font=("Segoe UI", 2)).pack()
@@ -1542,25 +1344,26 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         # Add "Fix Log Sizes" button if any fixable log findings
         fixable_logs = [f for f in findings if f.get("fixable") == "log_size"]
         if fixable_logs:
-            fix_frame = ctk.CTkFrame(self._spy_results_frame, fg_color="#1a2a3a",
+            fix_frame = ctk.CTkFrame(self._spy_results_frame, fg_color=theme.INFO_TINT,
                                       corner_radius=8)
             fix_frame.pack(fill="x", pady=6)
             ctk.CTkLabel(fix_frame, text="🔧 Quick Fix Available",
-                         font=("Segoe UI", 11, "bold"),
+                         font=("Segoe UI", 12, "bold"),
                          text_color=C_CYAN).pack(anchor="w", padx=10, pady=(6, 2))
             log_names = [f["fix_target"] for f in fixable_logs]
             ctk.CTkLabel(fix_frame,
-                text=f"Increase {', '.join(log_names)} logs from 20 MB to 200 MB\n"
-                     "This keeps ~6-12 months of history instead of ~3 days.",
-                font=("Segoe UI", 9), text_color=C_GRAY,
+                text=f"Make the {', '.join(log_names)} log 200 MB large.\n"
+                     "Windows deletes the oldest events when a log is full, so a larger one reaches further back.",
+                font=("Segoe UI", 11), text_color=C_GRAY,
                 justify="left").pack(anchor="w", padx=10, pady=(0, 4))
             ctk.CTkButton(fix_frame, text="Fix Log Sizes (requires admin)", width=220,
-                          height=30, fg_color="#226622", hover_color="#338833",
+                          height=30, fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
                           command=lambda logs=log_names: self._fix_log_sizes(logs)
                           ).pack(padx=10, pady=(0, 8))
 
+        self._spy_results_frame.pack(fill="x")
         self._spy_status.configure(
-            text=f"Done — {crits} critical, {warns} warnings, {infos} info")
+            text=f"Done: {crits} critical, {warns} warnings" + (f", {skipped} not checked" if skipped else ""))
 
     # ── User Accounts Tab ──
 
@@ -1577,7 +1380,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         ctk.CTkButton(top, text="Refresh", width=70, height=26,
                       command=self._load_accounts).pack(side="right")
         ctk.CTkButton(top, text="Scan Account History", width=150, height=26,
-                      fg_color="#1f538d", hover_color="#2b6194",
+                      fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER,
                       command=self._scan_account_history).pack(side="right", padx=4)
 
         self._accounts_frame = ctk.CTkFrame(scroll, fg_color="transparent")
@@ -1587,7 +1390,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         self._acct_hist_frame = ctk.CTkFrame(scroll, fg_color="transparent")
         self._acct_hist_frame.pack(fill="x", pady=(8, 0))
 
-        self.after(300, self._load_accounts)
+        self._load_accounts()
 
     def _load_accounts(self):
         self.work_q.put_nowait(("accounts",))
@@ -1595,9 +1398,9 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
     def _scan_account_history(self):
         """Scan all account events from Security log (all time, needs admin)."""
         if not self.engine._admin:
-            messagebox.showinfo("Admin Required",
-                "Scanning account history from Security log requires administrator privileges.\n\n"
-                "Right-click the app → Run as administrator.")
+            messagebox.showinfo("Administrator needed",
+                "Windows shows the history of accounts only to an administrator.\n\n"
+                "Use the \"Run as administrator\" button at the top.", parent=self)
             return
         self.work_q.put_nowait(("account_history",))
 
@@ -1605,6 +1408,10 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         """Build account cards."""
         for w in self._accounts_frame.winfo_children():
             w.destroy()
+        self._accounts_frame.pack_forget()  # one layout pass when it comes back
+        if not accounts:
+            ctk.CTkLabel(self._accounts_frame, text="The accounts could not be read. Press Refresh to try again.",
+                         font=("Segoe UI", 12), text_color=C_ORANGE).pack(pady=20)
 
         for acc in accounts:
             # Determine if this is a notable account
@@ -1614,7 +1421,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
             is_enabled = acc.get("enabled", False)
 
             if is_system and not is_enabled:
-                border_color = "#333333"
+                border_color = theme.BORDER
                 dim = True
             elif is_enabled:
                 border_color = C_GREEN
@@ -1636,13 +1443,13 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
             full_name = acc.get("full_name", "")
             if full_name and full_name != name_text:
                 name_text += f"  ({full_name})"
-            text_color = "#666666" if dim else C_WHITE
+            text_color = theme.TEXT_FAINT if dim else C_WHITE
             ctk.CTkLabel(hdr, text=name_text, font=("Segoe UI", 12, "bold"),
                          text_color=text_color).pack(side="left")
 
             status_text = "ACTIVE" if is_enabled else "DISABLED"
-            status_color = C_GREEN if is_enabled else "#666666"
-            ctk.CTkLabel(hdr, text=status_text, font=("Segoe UI", 10, "bold"),
+            status_color = C_GREEN if is_enabled else theme.TEXT_FAINT
+            ctk.CTkLabel(hdr, text=status_text, font=("Segoe UI", 12, "bold"),
                          text_color=status_color).pack(side="right")
 
             # Details grid
@@ -1666,33 +1473,34 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
             for i, (label, value) in enumerate(fields):
                 row_idx = i // 2
                 col_idx = (i % 2) * 2
-                lbl_color = "#555555" if dim else C_GRAY
-                val_color = "#555555" if dim else C_WHITE
-                ctk.CTkLabel(details, text=f"{label}:", font=("Segoe UI", 9, "bold"),
-                             text_color=lbl_color, width=90, anchor="w"
-                             ).grid(row=row_idx, column=col_idx, padx=(0, 4), pady=1, sticky="w")
-                ctk.CTkLabel(details, text=str(value)[:120], font=("Segoe UI", 9),
-                             text_color=val_color
-                             ).grid(row=row_idx, column=col_idx + 1, padx=(0, 20), pady=1, sticky="w")
+                lbl_color = theme.TEXT_FAINT if dim else C_GRAY
+                val_color = theme.TEXT_FAINT if dim else C_WHITE
+                fast_label(details, f"{label}:", 11, color=lbl_color, bg=CARD_BG, bold=True
+                           ).grid(row=row_idx, column=col_idx, padx=(0, 10), pady=4, sticky="w")
+                fast_label(details, str(value)[:120], 11, color=val_color, bg=CARD_BG
+                           ).grid(row=row_idx, column=col_idx + 1, padx=(0, 20), pady=4, sticky="w")
 
             for c in range(4):
-                details.columnconfigure(c, weight=1 if c % 2 else 0)
+                details.columnconfigure(c, weight=1 if c % 2 else 0, minsize=0 if c % 2 else 90)
 
-    def _populate_account_history(self, events: List):
+        self._accounts_frame.pack(fill="x", before=self._acct_hist_frame)
+
+    def _populate_account_history(self, answer: Tuple[List[ParsedEvent], bool]):
         """Show account-related events from Security log."""
+        events, full = answer
         for w in self._acct_hist_frame.winfo_children():
             w.destroy()
 
         if not events:
             ctk.CTkLabel(self._acct_hist_frame,
-                text="No account events found in Security log.\n"
-                     "Run as Administrator and click 'Scan Account History' to search.",
-                font=("Segoe UI", 10), text_color=C_GRAY).pack(pady=10)
+                text="The security log holds no account changes.",
+                font=("Segoe UI", 12), text_color=C_GRAY).pack(pady=10)
             return
 
         header = ctk.CTkFrame(self._acct_hist_frame, fg_color="transparent")
         header.pack(fill="x", pady=(4, 2))
-        ctk.CTkLabel(header, text=f"🔍 Account History — {len(events)} events found (all time)",
+        ctk.CTkLabel(header, text=f"🔍 Account history: {len(events)} events"
+                          + (" (only the newest)" if full else "") + ", as far back as the log reaches",
                      font=("Segoe UI", 12, "bold")).pack(side="left")
 
         # Treeview for account history
@@ -1712,7 +1520,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         self._acct_hist_tree.column("details", width=500, stretch=True)
         self._acct_hist_tree.tag_configure("CRITICAL", foreground=C_RED)
         self._acct_hist_tree.tag_configure("WARNING", foreground=C_ORANGE)
-        self._acct_hist_tree.tag_configure("INFO", foreground="#cccccc")
+        self._acct_hist_tree.tag_configure("INFO", foreground=theme.TEXT)
 
         vsb = ttk.Scrollbar(tree_frame, orient="vertical",
                              command=self._acct_hist_tree.yview)
@@ -1720,14 +1528,11 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         self._acct_hist_tree.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
 
-        self._acct_hist_events = events
-        for e in events:
+        self._tree_events[self._acct_hist_tree] = {
             self._acct_hist_tree.insert("", "end", values=(
-                e.timestamp, e.severity, e.title, e.details[:200]
-            ), tags=(e.severity,))
-
-        self._acct_hist_tree.bind("<Double-1>", lambda ev: self._show_event_detail(
-            self._acct_hist_tree, self._acct_hist_events))
+                e.timestamp, e.severity, e.title, e.details[:200]), tags=(e.severity,)): e
+            for e in events}
+        self._acct_hist_tree.bind("<Double-1>", lambda ev: self._show_event_detail(self._acct_hist_tree))
 
     # ── Historical Timeline Tab ──
 
@@ -1738,13 +1543,13 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         top = ctk.CTkFrame(f, fg_color="transparent")
         top.pack(fill="x", padx=6, pady=(4, 0))
 
-        ctk.CTkLabel(top, text="Range:", font=("Segoe UI", 10),
+        ctk.CTkLabel(top, text="Range:", font=("Segoe UI", 12),
                      text_color=C_GRAY).pack(side="left")
         self._range_buttons: Dict[int, ctk.CTkButton] = {}
-        for hours, label in [(24, "1d"), (168, "7d"), (720, "30d"), (0, "All")]:
+        for hours, label in [(24, "1d"), (168, "7d"), (720, "30d"), (8760, "1 year")]:
             btn = ctk.CTkButton(top, text=label, width=45, height=26,
-                fg_color="#1f538d" if hours == 24 else "#444444",
-                hover_color="#2b6194", font=("Segoe UI", 9),
+                fg_color=theme.ACCENT if hours == 24 else theme.CONTROL,
+                hover_color=theme.ACCENT_HOVER, font=("Segoe UI", 11),
                 command=lambda h=hours: self._set_range(h))
             btn.pack(side="left", padx=2)
             self._range_buttons[hours] = btn
@@ -1753,18 +1558,18 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         self._hist_search.pack(side="left", padx=(12, 4))
         self._hist_search.bind("<KeyRelease>", lambda e: self._filter_historical())
 
-        self._hist_count = ctk.CTkLabel(top, text="0 events", font=("Segoe UI", 10),
+        self._hist_count = ctk.CTkLabel(top, text="0 events", font=("Segoe UI", 12),
                                          text_color=C_GRAY)
         self._hist_count.pack(side="left", padx=10)
 
-        self._hist_progress = ctk.CTkLabel(top, text="", font=("Segoe UI", 9),
+        self._hist_progress = ctk.CTkLabel(top, text="", font=("Segoe UI", 11),
                                             text_color=C_CYAN)
         self._hist_progress.pack(side="left", padx=4)
 
         ctk.CTkButton(top, text="Refresh", width=70, height=26,
                       command=self._load_historical).pack(side="right", padx=4)
         ctk.CTkButton(top, text="Export", width=60, height=26,
-                      fg_color="#444444", hover_color="#555555",
+                      fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
                       command=self._export_historical).pack(side="right", padx=2)
 
         # Category filters
@@ -1787,26 +1592,31 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
         self.hist_tree.tag_configure("CRITICAL", foreground=C_RED)
         self.hist_tree.tag_configure("WARNING", foreground=C_ORANGE)
-        self.hist_tree.tag_configure("INFO", foreground="#cccccc")
+        self.hist_tree.tag_configure("INFO", foreground=theme.TEXT)
 
         vsb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.hist_tree.yview)
         self.hist_tree.configure(yscrollcommand=vsb.set)
         self.hist_tree.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
 
-        self.hist_tree.bind("<Double-1>", self._show_event_detail_hist)
+        self.hist_tree.bind("<Double-1>", lambda _e: self._show_event_detail(self.hist_tree))
+
+        # What could not be read; empty most of the time
+        self._hist_problems = ctk.CTkLabel(f, text="", font=("Segoe UI", 11), text_color=C_ORANGE,
+                                           anchor="w", justify="left", wraplength=1150)
+        self._hist_problems.pack(fill="x", padx=10)
+        self._load_historical()
 
     def _set_range(self, hours: int):
         self._hist_hours = hours
         for h, btn in self._range_buttons.items():
-            btn.configure(fg_color="#1f538d" if h == hours else "#444444")
+            btn.configure(fg_color=theme.ACCENT if h == hours else theme.CONTROL)
         self._load_historical()
 
     def _load_historical(self):
-        hours = self._hist_hours if self._hist_hours > 0 else 8760  # "All" = 1 year
         self._hist_progress.configure(text="Loading...")
-        cats, _ = self._snapshot_filters()
-        self.work_q.put_nowait(("historical", hours, cats))
+        # All categories, so that switching one on later has something to show.
+        self.work_q.put_nowait(("historical", self._hist_hours))
 
     def _filter_historical(self):
         """Apply category, severity, and text filters to historical events."""
@@ -1820,6 +1630,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                        search: str = ""):
         """Populate a treeview with filtered events."""
         tree.delete(*tree.get_children())
+        shown = self._tree_events[tree] = {}
         count = 0
         for e in events:
             if e.category not in categories:
@@ -1831,15 +1642,15 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                 if search not in searchable:
                     continue
 
-            tree.insert("", "end", values=(
+            shown[tree.insert("", "end", values=(
                 e.timestamp, e.category, e.severity,
                 e.event_id, e.title, e.details[:200]
-            ), tags=(e.severity,))
+            ), tags=(e.severity,))] = e
             count += 1
             if count >= 5000:
                 break
 
-        if tree == self.hist_tree:
+        if tree is getattr(self, "hist_tree", None):
             self._hist_count.configure(text=f"{count} events")
 
     def _export_historical(self):
@@ -1861,29 +1672,17 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         except (OSError, TypeError) as e:
             messagebox.showerror("Export Error", str(e))
 
-    def _show_event_detail_hist(self, event):
-        self._show_event_detail(self.hist_tree, self._hist_events)
-
-    def _show_event_detail(self, tree: ttk.Treeview, events: List[ParsedEvent]):
+    def _show_event_detail(self, tree: ttk.Treeview):
         sel = tree.selection()
-        if not sel:
-            return
-        vals = tree.item(sel[0], "values")
-        # Find matching event
-        ts, cat, sev, eid = vals[0], vals[1], vals[2], vals[3]
-        match = None
-        for e in events:
-            if e.timestamp == ts and str(e.event_id) == str(eid) and e.category == cat:
-                match = e
-                break
-        if not match:
+        match = self._tree_events.get(tree, {}).get(sel[0]) if sel else None
+        if match is None:
             return
 
         # Detail popup
         popup = ctk.CTkToplevel(self)
         popup.title("Event Detail")
         popup.geometry("700x550")
-        popup.transient(self.parent)
+        theme.attach_popup(popup, self.parent)
 
         scroll = ctk.CTkScrollableFrame(popup)
         scroll.pack(fill="both", expand=True, padx=10, pady=10)
@@ -1903,17 +1702,17 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
         # Summary line
         if match.details:
-            summary = ctk.CTkFrame(scroll, fg_color="#1a2a1a" if match.severity == "INFO"
-                                   else "#2a1a1a", corner_radius=8)
+            summary = ctk.CTkFrame(scroll, fg_color=theme.GOOD_TINT if match.severity == "INFO"
+                                   else theme.BAD_TINT, corner_radius=8)
             summary.pack(fill="x", pady=(0, 8))
             ctk.CTkLabel(summary, text=match.details,
-                         font=("Segoe UI", 11), wraplength=600,
+                         font=("Segoe UI", 12), wraplength=600,
                          justify="left").pack(padx=10, pady=8)
 
         # Core info
         info = ctk.CTkFrame(scroll, fg_color=CARD_BG, corner_radius=8)
         info.pack(fill="x", pady=(0, 8))
-        ctk.CTkLabel(info, text="Event Info", font=("Segoe UI", 11, "bold"),
+        ctk.CTkLabel(info, text="Event Info", font=("Segoe UI", 12, "bold"),
                      text_color=C_CYAN).pack(anchor="w", padx=10, pady=(6, 2))
         core_fields = [
             ("Time", match.timestamp),
@@ -1927,9 +1726,9 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                 continue
             row = ctk.CTkFrame(info, fg_color="transparent")
             row.pack(fill="x", padx=10, pady=1)
-            ctk.CTkLabel(row, text=f"{label}:", font=("Segoe UI", 10, "bold"),
+            ctk.CTkLabel(row, text=f"{label}:", font=("Segoe UI", 12, "bold"),
                          text_color=C_GRAY, width=100, anchor="w").pack(side="left")
-            ctk.CTkLabel(row, text=value, font=("Segoe UI", 10),
+            ctk.CTkLabel(row, text=value, font=("Segoe UI", 12),
                          wraplength=500, justify="left").pack(side="left")
         # Pad bottom
         ctk.CTkLabel(info, text="", font=("Segoe UI", 2)).pack()
@@ -1939,7 +1738,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
             data_frame = ctk.CTkFrame(scroll, fg_color=CARD_BG, corner_radius=8)
             data_frame.pack(fill="x", pady=(0, 8))
             ctk.CTkLabel(data_frame, text="Event Data (Parsed)",
-                         font=("Segoe UI", 11, "bold"),
+                         font=("Segoe UI", 12, "bold"),
                          text_color=C_CYAN).pack(anchor="w", padx=10, pady=(6, 2))
 
             # Friendly labels for common field names
@@ -2000,9 +1799,9 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
                 row = ctk.CTkFrame(data_frame, fg_color="transparent")
                 row.pack(fill="x", padx=10, pady=1)
-                ctk.CTkLabel(row, text=f"{friendly}:", font=("Segoe UI", 10, "bold"),
+                ctk.CTkLabel(row, text=f"{friendly}:", font=("Segoe UI", 12, "bold"),
                              text_color=C_GRAY, width=130, anchor="w").pack(side="left")
-                ctk.CTkLabel(row, text=display_val, font=("Segoe UI", 10),
+                ctk.CTkLabel(row, text=display_val, font=("Segoe UI", 12),
                              wraplength=450, justify="left").pack(side="left", fill="x")
 
             ctk.CTkLabel(data_frame, text="", font=("Segoe UI", 2)).pack()
@@ -2015,8 +1814,8 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
             xml_header = ctk.CTkFrame(xml_frame, fg_color="transparent")
             xml_header.pack(fill="x", padx=10, pady=(6, 2))
             ctk.CTkLabel(xml_header, text="Raw XML",
-                         font=("Segoe UI", 10, "bold"),
-                         text_color="#555555").pack(side="left")
+                         font=("Segoe UI", 12, "bold"),
+                         text_color=theme.TEXT_FAINT).pack(side="left")
 
             xml_container = ctk.CTkFrame(xml_frame, fg_color="transparent")
             xml_visible = [False]
@@ -2033,7 +1832,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                     # Lazy-load XML content
                     if not xml_container.winfo_children():
                         xml_text = ctk.CTkTextbox(xml_container, height=150,
-                                                   font=("Consolas", 8), fg_color="#1a1a1a")
+                                                   font=("Consolas", 11), fg_color=theme.INSET)
                         xml_text.pack(fill="x")
                         try:
                             from xml.dom.minidom import parseString
@@ -2047,8 +1846,8 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                         xml_text.configure(state="disabled")
 
             show_btn = ctk.CTkButton(xml_header, text="Show XML", width=80, height=24,
-                                      fg_color="#333333", hover_color="#444444",
-                                      font=("Segoe UI", 9), command=toggle_xml)
+                                      fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
+                                      font=("Segoe UI", 11), command=toggle_xml)
             show_btn.pack(side="right")
 
         # Close button
@@ -2065,24 +1864,24 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         top.pack(fill="x", padx=6, pady=(4, 0))
 
         self._live_status = ctk.CTkLabel(top, text="● MONITORING",
-            font=("Segoe UI", 11, "bold"), text_color=C_GREEN)
+            font=("Segoe UI", 12, "bold"), text_color=C_GREEN)
         self._live_status.pack(side="left")
 
         self._live_count_lbl = ctk.CTkLabel(top, text="0 events captured",
-            font=("Segoe UI", 10), text_color=C_GRAY)
+            font=("Segoe UI", 12), text_color=C_GRAY)
         self._live_count_lbl.pack(side="left", padx=15)
 
         self._pause_btn = ctk.CTkButton(top, text="Pause", width=70, height=26,
-            fg_color="#664400", hover_color="#885500",
+            fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
             command=self._toggle_live_pause)
         self._pause_btn.pack(side="right", padx=4)
 
         ctk.CTkButton(top, text="Clear", width=60, height=26,
-            fg_color="#444444", hover_color="#555555",
+            fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
             command=self._clear_live).pack(side="right", padx=2)
 
         ctk.CTkButton(top, text="Export", width=60, height=26,
-            fg_color="#444444", hover_color="#555555",
+            fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
             command=self._export_live).pack(side="right", padx=2)
 
         self._live_search = ctk.CTkEntry(top, placeholder_text="Filter...", width=180)
@@ -2109,22 +1908,24 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
         self.live_tree.tag_configure("CRITICAL", foreground=C_RED)
         self.live_tree.tag_configure("WARNING", foreground=C_ORANGE)
-        self.live_tree.tag_configure("INFO", foreground="#cccccc")
+        self.live_tree.tag_configure("INFO", foreground=theme.TEXT)
 
         vsb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.live_tree.yview)
         self.live_tree.configure(yscrollcommand=vsb.set)
         self.live_tree.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
 
-        self.live_tree.bind("<Double-1>", self._show_event_detail_live)
+        self.live_tree.bind("<Double-1>", lambda _e: self._show_event_detail(self.live_tree))
+        self._live_count_lbl.configure(text=f"{self._live_counter} events captured")
+        self._filter_live()  # what came in before this tab was opened
 
     def _toggle_live_pause(self):
         self._live_paused = not self._live_paused
         if self._live_paused:
-            self._pause_btn.configure(text="Resume", fg_color="#226622")
+            self._pause_btn.configure(text="Resume", fg_color=theme.ACCENT)
             self._live_status.configure(text="⏸ PAUSED", text_color=C_YELLOW)
         else:
-            self._pause_btn.configure(text="Pause", fg_color="#664400")
+            self._pause_btn.configure(text="Pause", fg_color=theme.CONTROL)
             self._live_status.configure(text="● MONITORING", text_color=C_GREEN)
 
     def _clear_live(self):
@@ -2155,15 +1956,12 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         except (OSError, TypeError) as e:
             messagebox.showerror("Export Error", str(e))
 
-    def _show_event_detail_live(self, event):
-        self._show_event_detail(self.live_tree, self._live_events.snapshot())
-
     def _start_live_poll(self):
         if not self.running:
             return
-        if not self._live_paused:
-            cats, _ = self._snapshot_filters()
-            self.work_q.put_nowait(("live", cats))
+        if not self._live_paused and not self._live_queued:
+            self._live_queued = True
+            self.work_q.put_nowait(("live",))
         self.after(self._poll_interval, self._start_live_poll)
 
     # ── Settings Tab ──
@@ -2177,12 +1975,12 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         poll_card = ctk.CTkFrame(scroll, fg_color=CARD_BG, corner_radius=8)
         poll_card.pack(fill="x", pady=4)
         ctk.CTkLabel(poll_card, text="Live Monitor Settings",
-                     font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=10, pady=(6, 4))
+                     font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=10, pady=(6, 4))
 
         row = ctk.CTkFrame(poll_card, fg_color="transparent")
         row.pack(fill="x", padx=10, pady=(0, 8))
-        ctk.CTkLabel(row, text="Poll interval:", font=("Segoe UI", 10)).pack(side="left")
-        self._poll_lbl = ctk.CTkLabel(row, text="5s", font=("Segoe UI", 10, "bold"),
+        ctk.CTkLabel(row, text="Poll interval:", font=("Segoe UI", 12)).pack(side="left")
+        self._poll_lbl = ctk.CTkLabel(row, text="5s", font=("Segoe UI", 12, "bold"),
                                        text_color=C_CYAN)
         self._poll_lbl.pack(side="right", padx=10)
         poll_slider = ctk.CTkSlider(row, from_=3, to=15, number_of_steps=12,
@@ -2196,34 +1994,34 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         admin_card = ctk.CTkFrame(scroll, fg_color=CARD_BG, corner_radius=8)
         admin_card.pack(fill="x", pady=4)
         ctk.CTkLabel(admin_card, text="Admin Status",
-                     font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=10, pady=(6, 4))
+                     font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=10, pady=(6, 4))
         status = "✓ Running as Administrator" if self.engine._admin else "⚠ Not Administrator"
         color = C_GREEN if self.engine._admin else C_ORANGE
-        ctk.CTkLabel(admin_card, text=status, font=("Segoe UI", 10),
+        ctk.CTkLabel(admin_card, text=status, font=("Segoe UI", 12),
                      text_color=color).pack(anchor="w", padx=10, pady=(0, 4))
         if not self.engine._admin:
             ctk.CTkLabel(admin_card,
-                text="Security log events (Account, Logon, Security Policy) require admin.\n"
-                     "Device, System, and Software events work without admin.",
-                font=("Segoe UI", 9), text_color=C_GRAY,
+                text="Logins, account changes and security settings need administrator rights.\n"
+                     "Devices, system and software work without them.",
+                font=("Segoe UI", 11), text_color=C_GRAY,
                 justify="left").pack(anchor="w", padx=10, pady=(0, 8))
 
         # Event reference
         ref_card = ctk.CTkFrame(scroll, fg_color=CARD_BG, corner_radius=8)
         ref_card.pack(fill="x", pady=4)
         ctk.CTkLabel(ref_card, text="Monitored Events",
-                     font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=10, pady=(6, 4))
+                     font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=10, pady=(6, 4))
 
         for cat in ALL_CATEGORIES:
             icon = CATEGORY_ICONS.get(cat, "")
-            cat_events = [e for e in EVENT_DEFS.values() if e.category == cat]
+            cat_events = [e for e in EVENT_DEFS if e.category == cat]
             events_str = ", ".join(f"{e.event_id} ({e.title})" for e in cat_events)
             row = ctk.CTkFrame(ref_card, fg_color="transparent")
             row.pack(fill="x", padx=10, pady=1)
-            ctk.CTkLabel(row, text=f"{icon} {cat}:", font=("Segoe UI", 9, "bold"),
-                         text_color=C_CYAN, width=90, anchor="w").pack(side="left")
-            ctk.CTkLabel(row, text=events_str, font=("Segoe UI", 8),
-                         text_color=C_GRAY, wraplength=800,
+            ctk.CTkLabel(row, text=f"{icon} {cat}:", font=("Segoe UI", 11, "bold"),
+                         text_color=C_CYAN, width=90, anchor="w").pack(side="left", anchor="n")
+            ctk.CTkLabel(row, text=events_str, font=("Segoe UI", 11),
+                         text_color=C_GRAY, wraplength=800, anchor="w",
                          justify="left").pack(side="left", fill="x", expand=True)
 
         ctk.CTkLabel(ref_card, text="", font=("Segoe UI", 1)).pack(pady=2)
@@ -2238,14 +2036,14 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                 continue
             try:
                 if job[0] == "historical":
-                    hours, cats = job[1], job[2]
-                    def progress_cb(msg, pct):
+                    def progress_cb(msg):
                         self.result_q.put(("hist_progress", msg))
-                    events = self.engine.query_events(hours, cats, callback=progress_cb)
-                    self.result_q.put(("historical", events))
+                    self.result_q.put(("historical", self.engine.query_events(job[1], callback=progress_cb)))
                 elif job[0] == "live":
-                    cats = job[1]
-                    events = self.engine.query_new_events(cats)
+                    try:
+                        events = self.engine.query_new_events()
+                    finally:
+                        self._live_queued = False
                     if events:
                         self.result_q.put(("live", events))
                 elif job[0] == "spy_check":
@@ -2257,8 +2055,11 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                 elif job[0] == "account_history":
                     events = self.engine.get_account_events_all_time()
                     self.result_q.put(("account_history", events))
-            except Exception:  # noqa: BLE001 - boundary: _worker_loop daemon
-                pass
+            except CannotCheck as exc:
+                self.result_q.put(("failed", job[0], str(exc)))
+            except Exception as exc:  # noqa: BLE001 - boundary: _worker_loop daemon
+                log.exception("job %s failed", job[0])
+                self.result_q.put(("failed", job[0], f"{type(exc).__name__}: {exc}"))
 
     def _process_queue(self):
         try:
@@ -2274,9 +2075,12 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                 elif msg[0] == "account_history":
                     self._populate_account_history(msg[1])
                 elif msg[0] == "historical":
-                    self._hist_events = msg[1]
+                    self._hist_events, problems = msg[1]
                     self._filter_historical()
                     self._hist_progress.configure(text="")
+                    self._hist_problems.configure(text="Not complete:  " + "   ".join(problems) if problems else "")
+                elif msg[0] == "failed":
+                    self._show_failure(msg[1], msg[2])
                 elif msg[0] == "hist_progress":
                     self._hist_progress.configure(text=msg[1])
                 elif msg[0] == "live":
@@ -2285,6 +2089,8 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                     # are evicted automatically when capacity is exceeded.
                     self._live_events.extend(new_events)
                     self._live_counter += len(new_events)
+                    if "Live Monitor" in self._unbuilt_tabs:
+                        continue  # the tab shows them when it is opened
                     self._live_count_lbl.configure(
                         text=f"{self._live_counter} events captured")
                     # Insert at top of tree — snapshot filters once so a toggle
@@ -2300,42 +2106,56 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                             searchable = f"{e.title} {e.details} {e.user} {e.category}".lower()
                             if search not in searchable:
                                 continue
-                        self.live_tree.insert("", 0, values=(
+                        iid = self.live_tree.insert("", 0, values=(
                             e.timestamp, e.category, e.severity,
                             e.event_id, e.title, e.details[:200]
                         ), tags=(e.severity,))
+                        self._tree_events[self.live_tree][iid] = e
                     # Trim tree to 5000
                     children = self.live_tree.get_children()
                     if len(children) > 5000:
                         for iid in children[5000:]:
                             self.live_tree.delete(iid)
+                            self._tree_events[self.live_tree].pop(iid, None)
         except Exception:  # noqa: BLE001 - boundary: _process_queue UI
-            pass
+            log.exception("showing a result failed")
         if self.running:
             self.after(100, self._process_queue)
+
+    def _show_failure(self, job: str, why: str) -> None:
+        """Say that a job did not work, where its result would be."""
+        if job == "spy_check":
+            self._spy_status.configure(text=f"The check failed: {why}")
+        elif job in ("accounts", "account_history"):
+            messagebox.showwarning("User accounts", f"This could not be read:\n{why}", parent=self)
+        elif job == "historical":
+            self._hist_progress.configure(text="")
+            self._hist_problems.configure(text=f"The events could not be read: {why}")
 
     # ── Cleanup ──
 
     def _fix_log_sizes(self, log_names: List[str]):
-        """Increase event log sizes to 200 MB."""
+        """Make event logs 200 MB large, after a yes."""
         if not is_admin():
-            messagebox.showinfo("Admin Required",
-                "Changing event log sizes requires administrator privileges.\n\n"
-                "Right-click the app and select 'Run as administrator', then try again.")
+            messagebox.showinfo("Administrator needed",
+                "Only an administrator can change the size of a log.\n\n"
+                "Use the \"Run as administrator\" button at the top.", parent=self)
+            return
+        if not messagebox.askyesno(
+                "Change log sizes", f"Let these logs grow to 200 MB each?\n\n{', '.join(log_names)}\n\n"
+                "This is a Windows setting. No event is deleted.", default="no", parent=self):
             return
 
         results = []
         target_size = 209715200  # 200 MB
-        for log in log_names:
-            rc, _, err = safe_run(["wevtutil", "sl", log, f"/ms:{target_size}"], timeout=10)
-            if rc == 0:
-                results.append(f"  {log}: increased to 200 MB")
-            else:
-                results.append(f"  {log}: FAILED — {err[:100]}")
+        for name in log_names:
+            try:
+                rc, _, err = run_text(["wevtutil", "sl", name, f"/ms:{target_size}"], timeout=10)
+            except CannotCheck as exc:
+                rc, err = 1, str(exc)
+            results.append(f"  {name}: " + ("now 200 MB" if rc == 0 else f"FAILED, {' '.join(err.split())[:100]}"))
 
-        messagebox.showinfo("Log Sizes Updated",
-            "Results:\n\n" + "\n".join(results) +
-            "\n\nEvent logs will now keep ~6-12 months of history.")
+        messagebox.showinfo("Log sizes", "\n".join(results), parent=self)
 
         # Re-run spy check to update the display
         self._run_spy_check()
@@ -2377,8 +2197,7 @@ def run_tool():
 
 
 if __name__ == "__main__":
-    ctk.set_appearance_mode("dark")
-    ctk.set_default_color_theme("blue")
+    theme.apply_app_theme()
     root = ctk.CTk()
     app = App(root)
     root.protocol("WM_DELETE_WINDOW", app.force_stop)
