@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Tests for the estimated 5-hour block engine (tools/claude_usage_limits.py)."""
+"""Tests for the estimated 5-hour block engine (tools/archived/claude_usage_limits.py)."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from tools.claude_usage_limits import (
+from tools.archived.claude_usage_limits import (
     PLAN_BLOCK_TOKEN_BUDGETS,
     UsageBlock,
     active_block,

@@ -44,8 +44,8 @@ file dropped into `tools/`; the launcher finds it, no registration needed.
 - **FFmpeg Studio** — screen/gameplay recorder, converter, and a visual area-selector overlay, with the GPU auto-detection above.
 - **Screen Lock (Kid-Safe)** — transparent keyboard-blocking overlay with an opacity slider and a `Ctrl+Alt+U` unlock.
 
-### 🧰 Developer
-- **Claude Usage Monitor** — live cost/token dashboard for Claude Code: parses local JSONL session logs into per-session cost, token, and "waste factor" breakdowns.
+### Archived
+- **Claude Usage Monitor** (`tools/archived/`) — live cost/token dashboard for Claude Code: parses local JSONL session logs into per-session cost, token, and "waste factor" breakdowns.
 
 ### 🎲 Fun / Experimental
 - **Decision Dice** — weighted-RNG decision maker with animated dice, custom profiles, and a decision journal. A playground piece, not a serious utility.

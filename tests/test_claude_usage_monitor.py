@@ -7,8 +7,8 @@ import threading
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-import tools.claude_usage_monitor as cum  # noqa: E402
-from tools.claude_usage_monitor import (  # noqa: E402
+import tools.archived.claude_usage_monitor as cum  # noqa: E402
+from tools.archived.claude_usage_monitor import (  # noqa: E402
     _is_cold_turn,
     _cache_efficiency,
     _cache_trend,
@@ -120,7 +120,7 @@ def test_cold_turns_cluster_end_false_when_only_2_of_last_5_are_cold():
     assert _cold_turns_cluster_end(turns) is False
 
 
-from tools.claude_usage_monitor import (  # noqa: E402
+from tools.archived.claude_usage_monitor import (  # noqa: E402
     _estimate_tool_tokens,
     _estimate_tool_cost,
 )
@@ -150,7 +150,7 @@ def test_estimate_tool_cost_zero_tokens_zero_cost():
     assert _estimate_tool_cost(0, 0, pricing) == 0.0
 
 
-from tools.claude_usage_monitor import (  # noqa: E402
+from tools.archived.claude_usage_monitor import (  # noqa: E402
     _rotate_subscores,
     _rotate_pill_state,
     _rotate_explanation,
@@ -257,7 +257,7 @@ def test_rotate_calibration_bands():
     a weight without re-running the calibration silently moves the alert rate,
     so this test fails loudly rather than letting the drift through.
     """
-    import tools.claude_usage_monitor as cum
+    import tools.archived.claude_usage_monitor as cum
 
     weights = (cum._ROTATE_W_SAVINGS, cum._ROTATE_W_REBUILD,
                cum._ROTATE_W_CACHE_TREND, cum._ROTATE_W_COLD_CLUSTER)
@@ -272,7 +272,7 @@ def test_rotate_calibration_bands():
 
 
 def test_rotate_status_card_empty_when_nothing_live():
-    from tools.claude_usage_monitor import _rotate_status_card
+    from tools.archived.claude_usage_monitor import _rotate_status_card
 
     assert _rotate_status_card([])["text"] == "—"
     # sessions too short to score also yield no verdict
@@ -281,7 +281,7 @@ def test_rotate_status_card_empty_when_nothing_live():
 
 
 def test_rotate_status_card_reports_worst_session():
-    from tools.claude_usage_monitor import _rotate_status_card
+    from tools.archived.claude_usage_monitor import _rotate_status_card
 
     healthy = _make_session([_turn(0.05)] * 10, assistant_turns=10)
     warm = [_turn(cost=0.03, inp=8, out=400, cr=200_000, cw=2_000)] * 8
@@ -295,7 +295,7 @@ def test_rotate_status_card_reports_worst_session():
 
 
 def test_rotate_status_card_counts_multiple_flagged():
-    from tools.claude_usage_monitor import _rotate_status_card
+    from tools.archived.claude_usage_monitor import _rotate_status_card
 
     warm = [_turn(cost=0.03, inp=8, out=400, cr=200_000, cw=2_000)] * 8
     bad = [_turn(cost=0.55, inp=8, out=400, cr=10_000, cw=200_000)] * 5
@@ -314,7 +314,7 @@ def test_waste_factor_is_priced_not_token_counted():
     Summing token classes at face value called it ~10x wasteful; pricing it
     shows the session costing slightly LESS per turn than at its start.
     """
-    from tools.claude_usage_monitor import _waste_factor
+    from tools.archived.claude_usage_monitor import _waste_factor
 
     early = [_turn(cost=0.040, inp=2, out=900, cr=25_000, cw=1_000)] * 5
     late = [_turn(cost=0.032, inp=2, out=300, cr=231_455, cw=1_000)] * 5
@@ -329,7 +329,7 @@ def test_waste_factor_is_priced_not_token_counted():
 
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
-from tools.claude_usage_monitor import (  # noqa: E402
+from tools.archived.claude_usage_monitor import (  # noqa: E402
     _parse_timestamp,
     _get_pricing,
     LOCAL_TZ,
@@ -424,7 +424,7 @@ class TestMonthsSpanned:
         """Return a minimal object whose _sessions attr lets _months_spanned run."""
         import types
         # Patch just the method onto a plain object — no GUI needed.
-        from tools.claude_usage_monitor import ClaudeUsageMonitor
+        from tools.archived.claude_usage_monitor import ClaudeUsageMonitor
         obj = object.__new__(ClaudeUsageMonitor)
         obj._sessions = sessions
         return obj
@@ -501,7 +501,7 @@ class TestGetPricing:
 # T1 — mtime-cache for JSONL parsing
 # =============================================================================
 
-from tools.claude_usage_monitor import (  # noqa: E402
+from tools.archived.claude_usage_monitor import (  # noqa: E402
     _parse_session_file_cached,
     _SESSION_CACHE,
 )
@@ -562,7 +562,7 @@ class TestSessionMtimeCache:
 # T4 — time-window filter bucketing
 # =============================================================================
 
-from tools.claude_usage_monitor import ClaudeUsageMonitor  # noqa: E402
+from tools.archived.claude_usage_monitor import ClaudeUsageMonitor  # noqa: E402
 
 
 class TestWindowFilter:
@@ -618,7 +618,7 @@ class TestWindowFilter:
 # T10 — notification dedup state
 # =============================================================================
 
-from tools.claude_usage_monitor import (  # noqa: E402
+from tools.archived.claude_usage_monitor import (  # noqa: E402
     _rotate_level,
     _should_notify,
     _record_notified,
@@ -690,7 +690,7 @@ class TestRecordNotified:
 # Cost composition + turn stats (Session Detail)
 # =============================================================================
 
-from tools.claude_usage_monitor import (  # noqa: E402
+from tools.archived.claude_usage_monitor import (  # noqa: E402
     _cost_composition,
     _turn_cost_stats,
 )
