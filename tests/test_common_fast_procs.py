@@ -28,10 +28,11 @@ def test_list_has_this_process_with_its_real_data():
 
 
 def test_list_covers_the_pids_psutil_sees():
+    before = set(psutil.pids())
     listed = {p.pid for p in list_processes()}
-    seen = set(psutil.pids())
-    # Processes start and stop between the two looks; allow a few.
-    assert len(seen - listed) <= max(5, len(seen) // 50)
+    after = set(psutil.pids())
+    # Processes start and stop all the time; what ran before and after ran during.
+    assert (before & after) - listed == set()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows process states")
