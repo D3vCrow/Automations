@@ -12,6 +12,9 @@ from __future__ import annotations
 import time
 from typing import Dict
 
+import pytest
+
+from tools import network_intrusion_detector_pro as nid
 from tools._common.verdict import VerdictState
 from tools.network_intrusion_detector_pro import (
     build_nid_verdict,
@@ -161,3 +164,46 @@ def test_summary_counts_and_dominant() -> None:
     assert s["benign_warn"] == 0
     assert s["dominant_attack"] in ("MITM", "SCAN")
     assert s["dominant_benign"] == "DEVICE"
+
+
+# ---------- an attack that goes on stays visible ----------
+
+def test_repeating_alert_counts_from_its_latest_time():
+    now = time.time()
+    stamp = lambda ago: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - ago))  # noqa: E731
+    alert = {"severity": "HIGH", "category": "MITM", "timestamp": stamp(3 * 3600),
+             "details": {"_count": 240, "_last_seen_ts": stamp(20)}}
+    assert nid.summarize_nid_alerts([alert], now)["attack_high"] == 1
+
+    alert["details"]["_last_seen_ts"] = stamp(2 * 3600)  # it stopped two hours ago
+    assert nid.summarize_nid_alerts([alert], now)["attack_high"] == 0
+
+
+# ---------- "clean" only when somebody said so ----------
+
+@pytest.fixture
+def checker(monkeypatch):
+    monkeypatch.setattr(nid.IPReputationChecker, "_load_keys", lambda self: None)
+    return nid.IPReputationChecker()
+
+
+def test_no_answer_is_not_clean(checker, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(nid.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(checker, "_query_virustotal", lambda ip: {})
+    monkeypatch.setattr(checker, "_query_abuseipdb", lambda ip: {})
+
+    assert checker.check_ip("8.8.8.8")["rep"] == nid.REP_UNCHECKED
+    assert checker.get_cached("8.8.8.8") is not None  # not asked again at once
+    clock[0] += checker.RETRY_AFTER_S + 1
+    assert checker.get_cached("8.8.8.8") is None  # but later
+
+    monkeypatch.setattr(checker, "_query_abuseipdb", lambda ip: {"abuse_score": 90})
+    assert checker.check_ip("8.8.8.8")["rep"] == nid.REP_DANGEROUS
+
+
+def test_one_answer_is_enough_for_clean(checker, monkeypatch):
+    monkeypatch.setattr(checker, "_query_virustotal", lambda ip: {"vt_malicious": 0})
+    monkeypatch.setattr(checker, "_query_abuseipdb", lambda ip: {})
+    assert checker.check_ip("8.8.8.8")["rep"] == nid.REP_CLEAN
+    assert checker.get_cached("8.8.8.8") is not None

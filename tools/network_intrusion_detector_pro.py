@@ -50,6 +50,7 @@ from typing import Dict, List, Optional, Tuple, Set
 from tools._common.threadsafe import BoundedDeque, SnapshotDict
 from tools._common.fast_procs import list_processes
 from tools._common.tree_sync import sync_rows
+from tools._common.tk_vars import read_int
 from tools._common.alert_store import BackgroundAlertStore
 from tools._common.atomic_io import atomic_write_json, read_json, sweep_stale_tmp
 from tools._common.verdict import (
@@ -398,6 +399,9 @@ REP_COLORS = {
 class IPReputationChecker:
     """Wraps VirusTotal v3 + AbuseIPDB v2 behind a single check_ip() call."""
 
+    # A lookup without an answer is tried again after this time.
+    RETRY_AFTER_S = 300.0
+
     # Rate-limit tracking
     VT_MAX_PER_MIN = 4
     ABUSE_MAX_PER_DAY = 1000
@@ -504,14 +508,15 @@ class IPReputationChecker:
     def check_ip(self, ip: str, force: bool = False) -> Dict:
         """
         Check an IP against VT + AbuseIPDB.  Returns a combined dict.
-        Results are cached for the session (unless force=True).
+        Results are cached for the session (unless force=True). Without any
+        answer the reputation is REP_UNCHECKED, never "clean".
         """
         if is_private_ip(ip):
             return {"rep": REP_CLEAN, "source": "private"}
 
-        with self._lock:
-            if not force and ip in self._cache:
-                return self._cache[ip]
+        cached = None if force else self.get_cached(ip)
+        if cached is not None:
+            return cached
 
         vt = self._query_virustotal(ip)
         ab = self._query_abuseipdb(ip)
@@ -528,17 +533,23 @@ class IPReputationChecker:
             result["rep"] = REP_DANGEROUS
         elif vt_mal >= 1 or abuse >= 15:
             result["rep"] = REP_SUSPICIOUS
-        else:
+        elif vt or ab:
             result["rep"] = REP_CLEAN
+        else:  # no key, over the limit, or the service did not answer
+            result["rep"] = REP_UNCHECKED
+            result["retry_at"] = time.monotonic() + self.RETRY_AFTER_S
 
         with self._lock:
             self._cache[ip] = result
         return result
 
     def get_cached(self, ip: str) -> Optional[Dict]:
-        """Return cached result or None."""
+        """Return cached result, or None when a lookup is due."""
         with self._lock:
-            return self._cache.get(ip)
+            result = self._cache.get(ip)
+        if result is not None and time.monotonic() >= result.get("retry_at", float("inf")):
+            return None
+        return result
 
     def reputation_upgrades_trust(self, ip: str, current_trust: str) -> str:
         """
@@ -925,7 +936,9 @@ def summarize_nid_alerts(alerts: List[Dict], now_epoch: float,
     attack_cats: Dict[str, int] = {}
     benign_cats: Dict[str, int] = {}
     for a in alerts:
-        epoch = _parse_alert_epoch(a.get("timestamp", ""))
+        # A repeating alert keeps its first time; what counts is the latest one.
+        seen = (a.get("details") or {}).get("_last_seen_ts") or a.get("timestamp", "")
+        epoch = _parse_alert_epoch(seen)
         if epoch is None or epoch < cutoff:
             continue
         sev = (a.get("severity") or "").upper()
@@ -2174,10 +2187,12 @@ class ConnectionDetailPopup:
                      font=ctk.CTkFont(size=16, weight="bold"),
                      text_color=ind_color).pack(side="left", padx=6, pady=4)
         label_map = {REP_CLEAN: "Clean", REP_SUSPICIOUS: "Suspicious", REP_DANGEROUS: "Dangerous"}
-        ctk.CTkLabel(badge_frame, text=label_map.get(indicator, "Unknown"),
+        ctk.CTkLabel(badge_frame, text=label_map.get(indicator, "Not checked"),
                      text_color=ind_color,
                      font=ctk.CTkFont(weight="bold")).pack(side="left", pady=4)
-        ctk.CTkLabel(badge_frame, text=f"  (via {rep.get('source', '?')})",
+        via = (f"  (via {rep['source']})" if rep.get("source")
+               else "  No answer. Check the API keys, or try again in a minute.")
+        ctk.CTkLabel(badge_frame, text=via,
                      text_color="gray").pack(side="left", pady=4, padx=4)
 
         def detail_row(lbl, val, val_color="white"):
@@ -3481,11 +3496,7 @@ class App(ctk.CTkFrame):
             self.scan_now()
         self._sample_activity()
         self.refresh_all()
-        try:
-            interval = max(1000, int(self.refresh_ms.get()))
-        except ValueError:
-            interval = 3500
-        self.after(interval, self._ui_tick)
+        self.after(max(1000, read_int(self.refresh_ms, 3500)), self._ui_tick)
 
     # ─────────────────────────────────────────────────────────────────────────
     # View refresh
