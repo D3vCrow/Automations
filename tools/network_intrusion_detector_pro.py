@@ -75,6 +75,7 @@ except ImportError:
     HAS_WATCHDOG = False
 
 TOOL_NAME = "Network Intrusion Detector Pro"
+TOOL_DESCRIPTION = "Watches your network for new devices and risky connections."
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Scapy lazy loader (SAFE)
@@ -388,11 +389,11 @@ REP_UNCHECKED  = "—"
 REP_PENDING    = "…"
 
 REP_COLORS = {
-    REP_CLEAN:      "#90EE90",
-    REP_SUSPICIOUS: "#FFA500",
-    REP_DANGEROUS:  "#FF4444",
-    REP_UNCHECKED:  "#888888",
-    REP_PENDING:    "#888888",
+    REP_CLEAN:      ui_theme.GOOD,
+    REP_SUSPICIOUS: ui_theme.WARN,
+    REP_DANGEROUS:  ui_theme.BAD,
+    REP_UNCHECKED:  ui_theme.TEXT_FAINT,
+    REP_PENDING:    ui_theme.TEXT_FAINT,
 }
 
 
@@ -1842,18 +1843,18 @@ def simple_prompt(parent, title: str, label: str, default: str = "") -> Optional
 
 # Trust/classification display colours
 TRUST_COLORS = {
-    "safe":       "#90EE90",   # light green
-    "known":      "#87CEEB",   # light blue
-    "unknown":    "#FFD700",   # gold / yellow
-    "suspicious": "#FFA500",   # orange
-    "dangerous":  "#FF4444",   # red
+    "safe":       ui_theme.GOOD,   # light green
+    "known":      ui_theme.INFO,   # light blue
+    "unknown":    ui_theme.WARN,   # gold / yellow
+    "suspicious": ui_theme.WARN,   # orange
+    "dangerous":  ui_theme.BAD,   # red
 }
 
 THREAT_LEVEL_COLORS = {
-    "LOW":      "#90EE90",
-    "MEDIUM":   "#FFD700",
-    "HIGH":     "#FFA500",
-    "CRITICAL": "#FF4444",
+    "LOW":      ui_theme.GOOD,
+    "MEDIUM":   ui_theme.WARN,
+    "HIGH":     ui_theme.WARN,
+    "CRITICAL": ui_theme.BAD,
 }
 
 
@@ -1887,12 +1888,12 @@ class ConnectionDetailPopup:
         scroll.pack(fill="both", expand=True, padx=0, pady=0)
         self._scroll = scroll  # exposed so _render_triage_panel can parent into it
 
-        header = ctk.CTkFrame(scroll, fg_color=("#1e1e2e", "#1e1e2e"), corner_radius=8)
+        header = ctk.CTkFrame(scroll, fg_color=(ui_theme.SURFACE, ui_theme.SURFACE), corner_radius=8)
         header.pack(fill="x", padx=12, pady=(12, 4))
         ctk.CTkLabel(header, text=f"  {c.get('process', '?')}",
                      font=ctk.CTkFont(size=15, weight="bold")).pack(side="left", pady=8, padx=4)
         ctk.CTkLabel(header, text=f"PID {c.get('pid', '?')}",
-                     text_color="gray").pack(side="left", pady=8, padx=4)
+                     text_color=ui_theme.TEXT_FAINT).pack(side="left", pady=8, padx=4)
         ctk.CTkLabel(header, text=trust.upper(),
                      text_color=color,
                      font=ctk.CTkFont(weight="bold")).pack(side="right", pady=8, padx=12)
@@ -1911,20 +1912,20 @@ class ConnectionDetailPopup:
         svc_name = c.get("service", "")
         svc_desc = c.get("service_desc", "")
         if svc_name:
-            svc_frame = ctk.CTkFrame(info, fg_color="#1a2a3a", corner_radius=6)
+            svc_frame = ctk.CTkFrame(info, fg_color=ui_theme.INFO_TINT, corner_radius=6)
             svc_frame.pack(fill="x", padx=8, pady=(4, 6))
             ctk.CTkLabel(
                 svc_frame,
                 text=f"  🔌  {svc_name}",
                 font=ctk.CTkFont(size=13, weight="bold"),
-                text_color="#87CEEB",
+                text_color=ui_theme.INFO,
                 anchor="w",
             ).pack(side="left", padx=8, pady=4)
             if svc_desc:
                 ctk.CTkLabel(
                     svc_frame,
                     text=svc_desc,
-                    text_color="#aaaaaa",
+                    text_color=ui_theme.TEXT_MUTED,
                     anchor="w",
                     wraplength=340,
                 ).pack(side="left", padx=4, pady=4)
@@ -1965,17 +1966,17 @@ class ConnectionDetailPopup:
             self._show_rep_results(cached)
         else:
             ctk.CTkLabel(self._rep_content, text="Not checked yet",
-                         text_color="gray").pack(anchor="w")
+                         text_color=ui_theme.TEXT_FAINT).pack(anchor="w")
 
         rep_btn_row = ctk.CTkFrame(rep_frame, fg_color="transparent")
         rep_btn_row.pack(fill="x", padx=8, pady=(0, 8))
         self._check_rep_btn = ctk.CTkButton(
             rep_btn_row, text="Check Reputation",
             command=lambda: self._check_reputation(remote_ip),
-            fg_color="#5865F2", hover_color="#4752C4", width=150,
+            fg_color=ui_theme.CONTROL, hover_color=ui_theme.CONTROL_HOVER, width=150,
         )
         self._check_rep_btn.pack(side="left", padx=4)
-        self._rep_status_lbl = ctk.CTkLabel(rep_btn_row, text="", text_color="gray")
+        self._rep_status_lbl = ctk.CTkLabel(rep_btn_row, text="", text_color=ui_theme.TEXT_FAINT)
         self._rep_status_lbl.pack(side="left", padx=8)
 
         if not rep_checker.has_keys:
@@ -1991,25 +1992,25 @@ class ConnectionDetailPopup:
             ctk.CTkButton(
                 btn_frame, text="Open Location",
                 command=lambda: self._open_location(exe_path),
-                fg_color="#3a7ebf", hover_color="#2b6194", width=130,
+                fg_color=ui_theme.ACCENT, hover_color=ui_theme.ACCENT_HOVER, width=130,
             ).pack(side="left", padx=4)
 
         ctk.CTkButton(
             btn_frame, text="Block IP",
             command=self._block_ip,
-            fg_color="#bf6d3a", hover_color="#944e2b", width=110,
+            fg_color=ui_theme.CONTROL, hover_color=ui_theme.CONTROL_HOVER, width=110,
         ).pack(side="left", padx=4)
 
         ctk.CTkButton(
             btn_frame, text="Trust IP",
             command=self._trust_ip,
-            fg_color="#3abf6d", hover_color="#2b944e", width=110,
+            fg_color=ui_theme.ACCENT, hover_color=ui_theme.ACCENT_HOVER, width=110,
         ).pack(side="left", padx=4)
 
         ctk.CTkButton(
             btn_frame, text="Kill Process",
             command=self._kill_process,
-            fg_color="#bf3a3a", hover_color="#942b2b", width=110,
+            fg_color=ui_theme.DANGER, hover_color=ui_theme.DANGER_HOVER, width=110,
         ).pack(side="left", padx=4)
 
         # AI triage button — gated on availability.
@@ -2139,7 +2140,7 @@ class ConnectionDetailPopup:
         self._triage_panel = panel
 
         if error:
-            ctk.CTkLabel(panel, text=error, text_color="#c44").pack(anchor="w", padx=8, pady=4)
+            ctk.CTkLabel(panel, text=error, text_color=ui_theme.BAD).pack(anchor="w", padx=8, pady=4)
             return
 
         if result is None:
@@ -2149,7 +2150,7 @@ class ConnectionDetailPopup:
         ctk.CTkLabel(
             panel,
             text=f"AI: {result.severity_human.upper()}{cached}",
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=ctk.CTkFont(size=12, weight="bold"),
         ).pack(anchor="w", padx=8, pady=(8, 0))
         ctk.CTkLabel(panel, text=result.why_it_matters, wraplength=500, anchor="w").pack(
             anchor="w", padx=8, pady=(4, 8)
@@ -2166,7 +2167,7 @@ class ConnectionDetailPopup:
             anchor="w",
         ).pack(anchor="w", padx=8, pady=(8, 0))
         if result.evidence:
-            ctk.CTkLabel(panel, text="Evidence:", font=ctk.CTkFont(size=9, weight="bold"), anchor="w").pack(
+            ctk.CTkLabel(panel, text="Evidence:", font=ctk.CTkFont(size=11, weight="bold"), anchor="w").pack(
                 anchor="w", padx=8, pady=(8, 0)
             )
             for ev in result.evidence:
@@ -2178,10 +2179,10 @@ class ConnectionDetailPopup:
             w.destroy()
 
         indicator = rep.get("rep", REP_UNCHECKED)
-        ind_color = REP_COLORS.get(indicator, "#888888")
+        ind_color = REP_COLORS.get(indicator, ui_theme.TEXT_FAINT)
 
         # Indicator badge
-        badge_frame = ctk.CTkFrame(self._rep_content, fg_color="#1a2a3a", corner_radius=6)
+        badge_frame = ctk.CTkFrame(self._rep_content, fg_color=ui_theme.INFO_TINT, corner_radius=6)
         badge_frame.pack(fill="x", pady=(2, 4))
         ctk.CTkLabel(badge_frame, text=f"  {indicator}  ",
                      font=ctk.CTkFont(size=16, weight="bold"),
@@ -2193,13 +2194,13 @@ class ConnectionDetailPopup:
         via = (f"  (via {rep['source']})" if rep.get("source")
                else "  No answer. Check the API keys, or try again in a minute.")
         ctk.CTkLabel(badge_frame, text=via,
-                     text_color="gray").pack(side="left", pady=4, padx=4)
+                     text_color=ui_theme.TEXT_FAINT).pack(side="left", pady=4, padx=4)
 
         def detail_row(lbl, val, val_color="white"):
             r = ctk.CTkFrame(self._rep_content, fg_color="transparent")
             r.pack(fill="x", pady=1)
             ctk.CTkLabel(r, text=lbl, width=140, anchor="w",
-                         text_color="gray").pack(side="left")
+                         text_color=ui_theme.TEXT_FAINT).pack(side="left")
             ctk.CTkLabel(r, text=str(val), anchor="w",
                          text_color=val_color).pack(side="left", padx=4)
 
@@ -2208,17 +2209,17 @@ class ConnectionDetailPopup:
             vt_mal = rep["vt_malicious"]
             vt_susp = rep.get("vt_suspicious", 0)
             vt_harm = rep.get("vt_harmless", 0)
-            mal_col = "#FF4444" if vt_mal > 0 else "#90EE90"
+            mal_col = ui_theme.BAD if vt_mal > 0 else ui_theme.GOOD
             detail_row("VT Malicious:", f"{vt_mal}  (suspicious: {vt_susp}, harmless: {vt_harm})", mal_col)
             detail_row("VT Reputation:", rep.get("vt_reputation", "?"))
 
         # AbuseIPDB results
         if "abuse_score" in rep:
             score = rep["abuse_score"]
-            score_col = "#FF4444" if score >= 50 else "#FFA500" if score >= 15 else "#90EE90"
+            score_col = ui_theme.BAD if score >= 50 else ui_theme.WARN if score >= 15 else ui_theme.GOOD
             detail_row("Abuse Score:", f"{score}%  ({rep.get('abuse_reports', 0)} reports)", score_col)
             if rep.get("abuse_is_tor"):
-                detail_row("Tor Node:", "YES", "#FF4444")
+                detail_row("Tor Node:", "YES", ui_theme.BAD)
             if rep.get("abuse_usage"):
                 detail_row("Usage Type:", rep.get("abuse_usage", ""))
             if rep.get("abuse_domain"):
@@ -2279,7 +2280,7 @@ class APIKeySettingsDialog:
         ctk.CTkLabel(self.win, text="🔑  API Keys for IP Reputation",
                      font=ctk.CTkFont(size=16, weight="bold")).pack(pady=(16, 4))
         ctk.CTkLabel(self.win, text="Keys are stored locally in tools/nid_api_keys.json",
-                     text_color="gray", font=ctk.CTkFont(size=11)).pack(pady=(0, 12))
+                     text_color=ui_theme.TEXT_FAINT, font=ctk.CTkFont(size=12)).pack(pady=(0, 12))
 
         form = ctk.CTkFrame(self.win)
         form.pack(fill="x", padx=20, pady=4)
@@ -2301,14 +2302,14 @@ class APIKeySettingsDialog:
         ctk.CTkEntry(r2, textvariable=self.abuse_var, width=340, show="*").pack(side="left", padx=4)
 
         # Status
-        self.status_lbl = ctk.CTkLabel(self.win, text="", text_color="gray")
+        self.status_lbl = ctk.CTkLabel(self.win, text="", text_color=ui_theme.TEXT_FAINT)
         self.status_lbl.pack(pady=4)
 
         # Buttons
         btns = ctk.CTkFrame(self.win, fg_color="transparent")
         btns.pack(pady=8)
         ctk.CTkButton(btns, text="Save", command=self._save,
-                      fg_color="#3abf6d", hover_color="#2b944e", width=100).pack(side="left", padx=6)
+                      fg_color=ui_theme.ACCENT, hover_color=ui_theme.ACCENT_HOVER, width=100).pack(side="left", padx=6)
         ctk.CTkButton(btns, text="Cancel", command=self.win.destroy, width=100).pack(side="left", padx=6)
 
         # Show current status
@@ -2321,7 +2322,7 @@ class APIKeySettingsDialog:
         rep.save_keys(self.vt_var.get(), self.abuse_var.get())
         has_vt = "✓" if rep._vt_key else "✗"
         has_ab = "✓" if rep._abuse_key else "✗"
-        self.status_lbl.configure(text=f"Saved!  VT: {has_vt}  |  AbuseIPDB: {has_ab}", text_color="#90EE90")
+        self.status_lbl.configure(text=f"Saved!  VT: {has_vt}  |  AbuseIPDB: {has_ab}", text_color=ui_theme.GOOD)
 
 
 class App(ctk.CTkFrame):
@@ -2330,6 +2331,7 @@ class App(ctk.CTkFrame):
         self.parent = parent
         parent.title("Network Intrusion Detector Pro")
         parent.geometry("1240x760")
+        parent.minsize(1000, 600)
         # Single topmost flash to bring window to front
         parent.attributes("-topmost", True)
         parent.after(100, lambda: parent.attributes("-topmost", False))
@@ -2416,20 +2418,7 @@ class App(ctk.CTkFrame):
     # ── Style helper (called ONCE) ────────────────────────────────────────────
 
     def _apply_tree_style(self):
-        style = ttk.Style(self)
-        style.configure(
-            "Treeview",
-            background="#2b2b2b", foreground="white",
-            fieldbackground="#2b2b2b", borderwidth=0, rowheight=25,
-        )
-        style.configure(
-            "Treeview.Heading",
-            background="#565b5e", foreground="white",
-            relief="flat", font=("Arial", 10, "bold"),
-        )
-        style.map("Treeview",
-            background=[("selected", "#1f538d")],
-            foreground=[("selected", "white")])
+        ui_theme.apply_dark_treeview_style(self)
 
     # ── UI build ──────────────────────────────────────────────────────────────
 
@@ -2439,26 +2428,32 @@ class App(ctk.CTkFrame):
         top = ctk.CTkFrame(self)
         top.pack(fill="x", padx=10, pady=8)
 
-        ctk.CTkLabel(top, text=f"Admin: {'YES' if is_admin_windows() else 'NO'}").pack(side="left")
-        ttk.Separator(top, orient="vertical").pack(side="left", fill="y", padx=10)
-        ctk.CTkLabel(top, text="Local IP").pack(side="left")
-        ctk.CTkEntry(top, textvariable=self.localip, width=120).pack(side="left", padx=6)
-        ctk.CTkLabel(top, text="Gateway").pack(side="left")
-        ctk.CTkEntry(top, textvariable=self.gateway, width=120).pack(side="left", padx=6)
-        ctk.CTkLabel(top, text="LAN CIDR").pack(side="left")
-        ctk.CTkEntry(top, textvariable=self.cidr, width=140).pack(side="left", padx=6)
-        ttk.Separator(top, orient="vertical").pack(side="left", fill="y", padx=10)
-        ctk.CTkCheckBox(top, text="Active discovery", variable=self.active_scan).pack(side="left", padx=6)
-        ctk.CTkCheckBox(top, text="Passive sniff", variable=self.passive_scan).pack(side="left", padx=6)
-        ctk.CTkLabel(top, text="Refresh (ms)").pack(side="left")
-        ctk.CTkEntry(top, textvariable=self.refresh_ms, width=80).pack(side="left", padx=6)
-        ctk.CTkButton(top, text="Scan now", command=self.scan_now,
-                      fg_color="#3a7ebf", hover_color="#2b6194").pack(side="left", padx=6)
-        ctk.CTkButton(top, text="Export report", command=self.export_report).pack(side="left", padx=6)
-        ctk.CTkButton(top, text="Force stop", command=self.force_stop,
-                      fg_color="#bf3a3a", hover_color="#942b2b").pack(side="left", padx=6)
-        ctk.CTkButton(top, text="⚙ API Keys", command=lambda: APIKeySettingsDialog(self.parent),
-                      fg_color="#565b5e", hover_color="#6e7377", width=90).pack(side="left", padx=6)
+        # Two rows, so nothing falls off the window: the network and what you
+        # can do, then how it scans.
+        first = ctk.CTkFrame(top)
+        first.pack(fill="x", padx=6, pady=(6, 2))
+        for text, var, width in (("Local IP", self.localip, 120), ("Gateway", self.gateway, 120),
+                                 ("Network range", self.cidr, 140)):
+            ctk.CTkLabel(first, text=text, text_color=ui_theme.TEXT_MUTED).pack(side="left", padx=(6, 0))
+            ctk.CTkEntry(first, textvariable=var, width=width).pack(side="left", padx=6)
+        ctk.CTkButton(first, text="API keys", width=90,
+                      command=lambda: APIKeySettingsDialog(self.parent)).pack(side="right", padx=(6, 0))
+        ctk.CTkButton(first, text="Export report", width=110,
+                      command=self.export_report).pack(side="right", padx=(6, 0))
+        ctk.CTkButton(first, text="Scan now", width=110, command=self.scan_now,
+                      fg_color=ui_theme.ACCENT, hover_color=ui_theme.ACCENT_HOVER).pack(side="right", padx=(6, 0))
+
+        second = ctk.CTkFrame(top)
+        second.pack(fill="x", padx=6, pady=(2, 6))
+        ctk.CTkCheckBox(second, text="Look for devices", variable=self.active_scan).pack(side="left", padx=6)
+        ctk.CTkCheckBox(second, text="Listen to traffic", variable=self.passive_scan,
+                        ).pack(side="left", padx=6)
+        ctk.CTkLabel(second, text="Refresh every", text_color=ui_theme.TEXT_MUTED).pack(side="left", padx=(12, 0))
+        ctk.CTkEntry(second, textvariable=self.refresh_ms, width=60).pack(side="left", padx=6)
+        ctk.CTkLabel(second, text="ms", text_color=ui_theme.TEXT_MUTED).pack(side="left")
+        admin = is_admin_windows()
+        ctk.CTkLabel(second, text="Administrator" if admin else "Not administrator: some checks are off",
+                     text_color=ui_theme.TEXT_MUTED if admin else ui_theme.WARN).pack(side="right", padx=6)
 
         # --- Plain-language verdict banner (the single top-line answer) ---
         self._build_verdict_banner()
@@ -2513,13 +2508,13 @@ class App(ctk.CTkFrame):
         self.verdict_headline_label.pack(side="left", padx=(12, 8))
 
         self.verdict_action_label = ctk.CTkLabel(
-            banner, text="", font=("Segoe UI", 11),
+            banner, text="", font=("Segoe UI", 12),
             anchor="w", justify="left", wraplength=1180)
         self.verdict_action_label.pack(fill="x", padx=12, pady=(0, 8))
 
         # Detail row is packed only while toggled open.
         self.verdict_detail_label = ctk.CTkLabel(
-            banner, text="", font=("Segoe UI", 10),
+            banner, text="", font=("Segoe UI", 12),
             anchor="w", justify="left", wraplength=1180)
 
     def _toggle_verdict_detail(self):
@@ -2610,11 +2605,11 @@ class App(ctk.CTkFrame):
             ctk.CTkLabel(names, text=title, anchor="w", text_color=ui_theme.TEXT,
                          font=(ui_theme.FONT_FAMILY, 13, "bold")).pack(anchor="w")
             ctk.CTkLabel(names, text=sub, anchor="w", text_color=ui_theme.TEXT_FAINT,
-                         font=(ui_theme.FONT_FAMILY, 9)).pack(anchor="w")
+                         font=(ui_theme.FONT_FAMILY, 11)).pack(anchor="w")
             pill = ctk.CTkLabel(top, text="", width=110, corner_radius=8,
                                 fg_color=ui_theme.SURFACE_ALT,
                                 text_color=ui_theme.TEXT_FAINT,
-                                font=(ui_theme.FONT_FAMILY, 10, "bold"))
+                                font=(ui_theme.FONT_FAMILY, 12, "bold"))
             pill.pack(side="right", anchor="e")
             self.dash_pills[key] = pill
 
@@ -2628,7 +2623,7 @@ class App(ctk.CTkFrame):
         chart_frame = ctk.CTkFrame(scroll)
         chart_frame.pack(fill="x", padx=5, pady=(2, 4))
         ctk.CTkLabel(chart_frame, text="Activity — Last 5 Minutes",
-                     font=(ui_theme.FONT_FAMILY, 10, "bold"),
+                     font=(ui_theme.FONT_FAMILY, 12, "bold"),
                      text_color=ui_theme.TEXT_MUTED).pack(anchor="w", padx=10, pady=(4, 0))
         self.activity_canvas = tk.Canvas(chart_frame, height=170,
                                          bg=ui_theme.SURFACE_ALT, highlightthickness=0)
@@ -2639,7 +2634,7 @@ class App(ctk.CTkFrame):
         info_frame.pack(fill="x", padx=5, pady=(2, 8))
         self.dash_info = ctk.CTkLabel(info_frame, text="", anchor="w", justify="left",
                                       text_color=ui_theme.TEXT_MUTED,
-                                      font=(ui_theme.FONT_FAMILY, 10))
+                                      font=(ui_theme.FONT_FAMILY, 12))
         self.dash_info.pack(anchor="w", padx=10, pady=6)
 
         self._update_dashboard()
@@ -2795,9 +2790,9 @@ class App(ctk.CTkFrame):
         self.dev_summary.pack(side="right", padx=10)
 
         cols = ("trusted", "label", "mac", "ip", "last_seen")
-        self.dev_tree = ttk.Treeview(f, columns=cols, show="headings", height=22)
+        self.dev_tree = ttk.Treeview(f, columns=cols, show="headings", height=5)
         for c in cols:
-            self.dev_tree.heading(c, text=c.upper())
+            self.dev_tree.heading(c, text=c.replace("_", " ").upper())
             w = 140
             if c == "mac":
                 w = 180
@@ -2819,7 +2814,7 @@ class App(ctk.CTkFrame):
     def _build_connections(self):
         f = self.tab_connections
         cols = ("trust", "rep", "process", "service", "laddr", "raddr", "country", "org", "status")
-        self.conn_tree = ttk.Treeview(f, columns=cols, show="headings", height=26)
+        self.conn_tree = ttk.Treeview(f, columns=cols, show="headings", height=5)
         headings = {
             "trust": "TRUST", "rep": "REP", "process": "PROCESS", "service": "SERVICE",
             "laddr": "LOCAL", "raddr": "REMOTE",
@@ -2853,7 +2848,7 @@ class App(ctk.CTkFrame):
         ctk.CTkButton(filter_frame, text="Trust IP", command=self.trust_connection_ip).pack(side="left", padx=6)
         ctk.CTkButton(filter_frame, text="Untrust IP", command=self.untrust_connection_ip).pack(side="left", padx=6)
         ctk.CTkButton(filter_frame, text="Block IP (Firewall)", command=self.block_selected_ip,
-                      fg_color="#bf6d3a", hover_color="#944e2b").pack(side="left", padx=6)
+                      fg_color=ui_theme.CONTROL, hover_color=ui_theme.CONTROL_HOVER).pack(side="left", padx=6)
 
     def _on_conn_double_click(self, _event):
         sel = self.conn_tree.selection()
@@ -2880,12 +2875,12 @@ class App(ctk.CTkFrame):
 
         info = ctk.CTkLabel(
             f, text="All unknown / suspicious / dangerous connections ever seen (persisted across sessions)",
-            text_color="gray", font=ctk.CTkFont(size=12))
+            text_color=ui_theme.TEXT_FAINT, font=ctk.CTkFont(size=12))
         info.pack(anchor="w", padx=10, pady=(8, 2))
 
         cols = ("trust", "rep", "remote_ip", "process", "service", "raddr",
                 "country", "org", "first_seen", "last_seen", "times_seen")
-        self.hist_tree = ttk.Treeview(f, columns=cols, show="headings", height=24)
+        self.hist_tree = ttk.Treeview(f, columns=cols, show="headings", height=5)
         headings = {
             "trust": "TRUST", "rep": "REP", "remote_ip": "REMOTE IP",
             "process": "PROCESS", "service": "SERVICE", "raddr": "REMOTE ADDR",
@@ -2918,7 +2913,7 @@ class App(ctk.CTkFrame):
         hist_combo.bind("<<ComboboxSelected>>", lambda _e: self.refresh_history())
         ctk.CTkButton(bar, text="Refresh", command=self.refresh_history, width=80).pack(side="left", padx=6)
         ctk.CTkButton(bar, text="Clear All", command=self._clear_history, width=80,
-                      fg_color="#bf3a3a", hover_color="#942b2b").pack(side="right", padx=6)
+                      fg_color=ui_theme.DANGER, hover_color=ui_theme.DANGER_HOVER).pack(side="right", padx=6)
 
     def _on_hist_double_click(self, event):
         sel = self.hist_tree.selection()
@@ -2975,9 +2970,9 @@ class App(ctk.CTkFrame):
         ctk.CTkButton(bar, text="Clear alerts", command=self.clear_alerts).pack(side="left", padx=6)
 
         cols = ("time", "severity", "category", "title")
-        self.alert_tree = ttk.Treeview(f, columns=cols, show="headings", height=20)
+        self.alert_tree = ttk.Treeview(f, columns=cols, show="headings", height=5)
         for c in cols:
-            self.alert_tree.heading(c, text=c.upper())
+            self.alert_tree.heading(c, text=c.replace("_", " ").upper())
             w = 760 if c == "title" else 180
             self.alert_tree.column(c, width=w, stretch=(c == "title"))
         self.alert_tree.pack(fill="both", expand=True, padx=8, pady=8)
@@ -3001,9 +2996,9 @@ class App(ctk.CTkFrame):
         ctk.CTkLabel(f, text="Trusted Devices (MAC)",
                      font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", padx=10, pady=(8, 2))
         cols = ("mac", "label", "first_seen")
-        self.trust_tree = ttk.Treeview(f, columns=cols, show="headings", height=10)
+        self.trust_tree = ttk.Treeview(f, columns=cols, show="headings", height=5)
         for c in cols:
-            self.trust_tree.heading(c, text=c.upper())
+            self.trust_tree.heading(c, text=c.replace("_", " ").upper())
             w = 280 if c == "label" else 220
             self.trust_tree.column(c, width=w, stretch=True)
         self.trust_tree.pack(fill="both", expand=True, padx=8, pady=(2, 4))
@@ -3016,9 +3011,9 @@ class App(ctk.CTkFrame):
         ctk.CTkLabel(f, text="Trusted IPs (Connections)",
                      font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", padx=10, pady=(6, 2))
         ip_cols = ("ip", "label", "first_seen", "notes")
-        self.trust_ip_tree = ttk.Treeview(f, columns=ip_cols, show="headings", height=10)
+        self.trust_ip_tree = ttk.Treeview(f, columns=ip_cols, show="headings", height=5)
         for c in ip_cols:
-            self.trust_ip_tree.heading(c, text=c.upper())
+            self.trust_ip_tree.heading(c, text=c.replace("_", " ").upper())
             w = 300 if c == "notes" else 200 if c == "label" else 160
             self.trust_ip_tree.column(c, width=w, stretch=(c == "notes"))
         self.trust_ip_tree.pack(fill="both", expand=True, padx=8, pady=(2, 4))
@@ -3042,21 +3037,21 @@ class App(ctk.CTkFrame):
         self.threat_level_label = ctk.CTkLabel(
             gauge_frame, text="LOW",
             font=ctk.CTkFont(size=16, weight="bold"),
-            text_color="#90EE90",
+            text_color=ui_theme.GOOD,
         )
         self.threat_level_label.pack(side="left", padx=8, pady=8)
 
         # Stats row
         stats_frame = ctk.CTkFrame(f, fg_color="transparent")
         stats_frame.pack(fill="x", padx=8, pady=2)
-        self.threat_stats_label = ctk.CTkLabel(stats_frame, text="", text_color="gray")
+        self.threat_stats_label = ctk.CTkLabel(stats_frame, text="", text_color=ui_theme.TEXT_FAINT)
         self.threat_stats_label.pack(side="left", padx=12)
 
         # Active threats list
         cols = ("time", "severity", "category", "title")
-        self.threat_tree = ttk.Treeview(f, columns=cols, show="headings", height=16)
+        self.threat_tree = ttk.Treeview(f, columns=cols, show="headings", height=5)
         for c in cols:
-            self.threat_tree.heading(c, text=c.upper())
+            self.threat_tree.heading(c, text=c.replace("_", " ").upper())
             w = 600 if c == "title" else 150
             self.threat_tree.column(c, width=w, stretch=(c == "title"))
         self.threat_tree.pack(fill="both", expand=True, padx=8, pady=8)
@@ -3066,10 +3061,10 @@ class App(ctk.CTkFrame):
         act.pack(fill="x", padx=8, pady=(0, 8))
         ctk.CTkButton(act, text="Kill Process",
                       command=self.threats_kill_process,
-                      fg_color="#bf3a3a", hover_color="#942b2b").pack(side="left", padx=6)
+                      fg_color=ui_theme.DANGER, hover_color=ui_theme.DANGER_HOVER).pack(side="left", padx=6)
         ctk.CTkButton(act, text="Block IP (Firewall)",
                       command=self.threats_block_ip,
-                      fg_color="#bf6d3a", hover_color="#944e2b").pack(side="left", padx=6)
+                      fg_color=ui_theme.CONTROL, hover_color=ui_theme.CONTROL_HOVER).pack(side="left", padx=6)
         ctk.CTkButton(act, text="Investigate",
                       command=self.threats_investigate).pack(side="left", padx=6)
         ctk.CTkButton(act, text="Refresh",
@@ -3686,9 +3681,9 @@ class App(ctk.CTkFrame):
              (a.get("severity", ""),))
             for iid, a in self._threat_rows.items()
         ])
-        self.threat_tree.tag_configure("HIGH", foreground="#FF4444")
-        self.threat_tree.tag_configure("WARN", foreground="#FFA500")
-        self.threat_tree.tag_configure("INFO", foreground="#90EE90")
+        self.threat_tree.tag_configure("HIGH", foreground=ui_theme.BAD)
+        self.threat_tree.tag_configure("WARN", foreground=ui_theme.WARN)
+        self.threat_tree.tag_configure("INFO", foreground=ui_theme.GOOD)
 
     # ── Alert-tree right-click context menu ───────────────────────────────────
 
@@ -3803,8 +3798,7 @@ def run_tool():
     # globally (Main.py / _runner.py); launched standalone they are not, so
     # without this the un-tinted CTk frames fall back to the system light
     # theme and render white around the explicitly-dark cards and chart.
-    ctk.set_appearance_mode("Dark")
-    ctk.set_default_color_theme("blue")
+    ui_theme.apply_app_theme()
     try:
         if tk._default_root is None:
             root = ctk.CTkToplevel()
