@@ -50,9 +50,12 @@ def run_text(
         CannotCheck: The tool is missing or did not finish in time.
     """
     codec = encoding if os.name == "nt" or encoding != "oem" else "utf-8"
+    # Started from PowerShell 7, the app inherits its module folders, and Windows
+    # PowerShell 5.1 then fails to load its own commands. Without the variable it
+    # finds its own folders again.
+    clean = {name: value for name, value in os.environ.items() if name.upper() != "PSMODULEPATH"}
     try:
-        done = run_hidden(cmd, capture_output=True, timeout=timeout,
-                          env={**os.environ, **env} if env else None)
+        done = run_hidden(cmd, capture_output=True, timeout=timeout, env={**clean, **(env or {})})
     except TimeoutExpired as exc:
         raise CannotCheck(f"{cmd[0]} did not answer within {timeout:.0f} seconds.") from exc
     except OSError as exc:

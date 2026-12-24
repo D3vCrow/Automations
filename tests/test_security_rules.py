@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -176,3 +177,19 @@ def test_restart_opens_this_tool_through_the_runner(tmp_path):
     bad = arguments.replace(str(tool), str(tmp_path / "missing.py"))
     done = subprocess.run(f'"{sys.executable}" {bad}', capture_output=True, text=True, timeout=60, cwd=tmp_path)
     assert done.returncode == 3 and "missing.py" in done.stderr
+
+
+@windows_only
+def test_windows_powershell_works_when_powershell_7_started_the_app(tmp_path, monkeypatch):
+    # PowerShell 7 puts its own module folders first. Windows PowerShell 5.1
+    # cannot load them, so its signature and certificate commands were gone.
+    module = tmp_path / "Microsoft.PowerShell.Security"
+    module.mkdir()
+    (module / "Microsoft.PowerShell.Security.psd1").write_text(
+        "@{ ModuleVersion='7.0.0.0'; GUID='A94C8C7E-9810-47C0-B8AF-65089C13A35A'; PowerShellVersion='7.0';"
+        " CompatiblePSEditions=@('Core'); CmdletsToExport='Get-AuthenticodeSignature' }", encoding="ascii")
+    monkeypatch.setenv("PSModulePath", f"{tmp_path};{os.environ.get('PSModulePath', '')}")
+    _code, text, errors = rules.run_text(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+         "(Get-AuthenticodeSignature -LiteralPath $env:SystemRoot\\System32\\notepad.exe).Status"])
+    assert text.strip() == "Valid", errors
