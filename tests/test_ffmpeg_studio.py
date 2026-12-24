@@ -14,9 +14,11 @@ Skipped here (need subprocess/FFmpeg mocking — out of scope for B4 smoke):
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 
+import psutil
 import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -236,3 +238,85 @@ def test_build_unknown_gpu_falls_back_to_cpu_encoder():
     # current implementation), but the encoder lookup returns libx264.
     assert args[1] == "libx264"
     assert args[-2:] == ["-pix_fmt", "yuv420p"]
+
+
+# ---------- microphone list ----------
+
+NEW_LISTING = '''[in#0 @ 1] "OBS Virtual Camera" (video)
+[in#0 @ 1]   Alternative name "@device_sw_{860BB310}"
+[in#0 @ 1] "Microphone (2- High Definition Audio Device)" (audio)
+[in#0 @ 1]   Alternative name "@device_cm_{33D9A762}"
+[in#0 @ 1] "Capture Card" (audio, video)
+Error opening input file dummy.
+'''
+
+OLD_LISTING = '''[dshow @ 1] DirectShow video devices (some may be both video and audio devices)
+[dshow @ 1]  "Integrated Camera"
+[dshow @ 1] DirectShow audio devices
+[dshow @ 1]  "Microphone (Realtek Audio)"
+[dshow @ 1]     Alternative name "@device_cm_{33D9A762}"
+'''
+
+
+def test_audio_devices_from_current_ffmpeg():
+    assert fs._parse_audio_devices(NEW_LISTING) == [
+        "Microphone (2- High Definition Audio Device)", "Capture Card"]
+
+
+def test_audio_devices_from_older_ffmpeg():
+    assert fs._parse_audio_devices(OLD_LISTING) == ["Microphone (Realtek Audio)"]
+
+
+def test_no_audio_devices():
+    assert fs._parse_audio_devices("Error opening input file dummy.") == []
+
+
+# ---------- what really happened to a recording ----------
+
+def _child(code: str) -> subprocess.Popen:
+    return subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE)
+
+
+def test_finish_recording_good_file(tmp_path):
+    out = tmp_path / "v.mp4"
+    out.write_bytes(b"video")
+    proc = _child("import sys; assert sys.stdin.read(1) == 'q'")
+    assert fs._finish_recording(proc, str(out)) == (True, "")
+
+
+def test_finish_recording_reports_an_error_code(tmp_path):
+    out = tmp_path / "v.mp4"
+    out.write_bytes(b"video")
+    ok, problem = fs._finish_recording(_child("raise SystemExit(3)"), str(out))
+    assert not ok and "code 3" in problem
+
+
+def test_finish_recording_reports_an_empty_file(tmp_path):
+    ok, problem = fs._finish_recording(_child("pass"), str(tmp_path / "missing.mp4"))
+    assert not ok and "no video" in problem
+
+
+def test_finish_recording_stops_a_stuck_ffmpeg(tmp_path):
+    proc = _child("import time; time.sleep(60)")
+    ok, problem = fs._finish_recording(proc, str(tmp_path / "v.mp4"), timeout=0.5)
+    assert not ok and "did not finish in time" in problem
+    assert proc.poll() is not None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows job objects")
+def test_helper_program_ends_with_the_app_that_started_it():
+    """Kill a parent the hard way; its tied child must be gone too."""
+    parent = subprocess.Popen(
+        [sys.executable, "-c",
+         "import subprocess, sys, time\n"
+         "from tools._common.child_job import end_with_this_app\n"
+         "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+         "print(p.pid, end_with_this_app(p), flush=True)\n"
+         "time.sleep(60)\n"],
+        cwd=PROJECT_ROOT, stdout=subprocess.PIPE, text=True)
+    pid, tied = parent.stdout.readline().split()
+    assert tied == "True"
+    child = psutil.Process(int(pid))
+    parent.kill()
+    parent.wait()
+    child.wait(timeout=5)

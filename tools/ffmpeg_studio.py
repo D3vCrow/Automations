@@ -20,6 +20,7 @@ from tkinter import filedialog, messagebox, scrolledtext
 
 import customtkinter as ctk
 
+from tools._common.child_job import end_with_this_app
 from tools._common.config import get_path
 from tools._common.exceptions import narrow_excepts
 from tools._common.logging import get_logger
@@ -322,21 +323,63 @@ def _detect_audio_devices():
     """
     r = subprocess.run(
         ["ffmpeg", "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
-        capture_output=True, text=True,
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
-    devices, in_audio = [], False
-    for line in r.stderr.splitlines():
+    return _parse_audio_devices(r.stderr)
+
+def _parse_audio_devices(listing):
+    """Return the audio input names from ``ffmpeg -list_devices`` output.
+
+    Today's FFmpeg marks each device with its kind: ``"Microphone" (audio)``.
+    Older versions printed a header above the audio devices instead.
+    """
+    devices, under_audio_header = [], False
+    for line in listing.splitlines():
         if "DirectShow audio devices" in line:
-            in_audio = True
+            under_audio_header = True
             continue
         if "DirectShow video devices" in line:
-            in_audio = False
-        if in_audio:
-            m = re.search(r'"([^"]+)"', line)
-            if m and "Alternative name" not in line:
-                devices.append(m.group(1))
-    return devices or []
+            under_audio_header = False
+            continue
+        m = re.search(r'"([^"]+)"(.*)$', line)
+        if not m or "Alternative name" in line:
+            continue
+        name, kind = m.group(1), m.group(2)
+        if "audio" in kind if "(" in kind else under_audio_header:
+            devices.append(name)
+    return devices
+
+def _finish_recording(proc, out_file, timeout=30.0):
+    """Ask FFmpeg to stop, wait for it, and check the result.
+
+    Can take seconds while FFmpeg closes the file, so never call it on the
+    window thread.
+
+    Returns:
+        ``(ok, problem)``; ``problem`` is empty when the recording is good.
+    """
+    if proc.poll() is None:
+        try:
+            proc.stdin.write(b"q")
+            proc.stdin.flush()
+        except OSError:
+            pass  # It ended in this very moment; wait() below tells how.
+    try:
+        code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        return False, "FFmpeg did not finish in time and was stopped. The file may not play."
+    if code != 0:
+        return False, f"FFmpeg stopped with an error (code {code}). The file may not play."
+    try:
+        size = os.path.getsize(out_file)
+    except OSError:
+        size = 0
+    if size == 0:
+        return False, "FFmpeg wrote no video."
+    return True, ""
 
 def _gpu_key_from_label(label):
     l = label.lower()
@@ -429,6 +472,8 @@ def run_tool():
     recording_proc    = None
     record_start_time = None
     timer_running     = False
+    stopping          = False  # FFmpeg was asked to stop and is closing the file
+    closing           = False  # close the window as soon as the file is done
     _lockable_widgets = []
 
     # ── helpers ──────────────────────────────────────────────────────────────
@@ -464,6 +509,9 @@ def run_tool():
 
     def _tick_timer():
         if not timer_running:
+            return
+        if recording_proc is not None and recording_proc.poll() is not None:
+            stop_recording()  # FFmpeg ended by itself, for example on a full disk
             return
         elapsed = int(time.time() - record_start_time)
         m, s = divmod(elapsed, 60)
@@ -623,6 +671,11 @@ def run_tool():
                 stderr=log_file,         # both streams → log file
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
+            # If this window is killed, the recording must not go on unseen.
+            end_with_this_app(recording_proc)
+            recording_proc._log_file = log_file
+            recording_proc._log_path = log_path
+            recording_proc._out_file = out_file
         except FileNotFoundError:
             messagebox.showerror("FFmpeg not found",
                                  "FFmpeg was not found. Make sure it is installed and in your PATH.", parent=win)
@@ -643,10 +696,14 @@ def run_tool():
         _set_lock("disabled")
         set_status("Starting FFmpeg…", "#FFA500")
 
+        proc = recording_proc
+
         def _verify_startup():
             """Wait 2.5 s then check if FFmpeg is still alive."""
             time.sleep(2.5)
-            ret = recording_proc.poll()
+            if recording_proc is not proc or stopping:
+                return  # stopped meanwhile, stop_recording reports it
+            ret = proc.poll()
 
             if ret is not None:
                 # FFmpeg already exited → failure
@@ -663,6 +720,10 @@ def run_tool():
                     pass
 
                 def _on_fail():
+                    nonlocal recording_proc
+                    if recording_proc is not proc or stopping:
+                        return
+                    recording_proc = None
                     start_rec_btn.configure(state="normal", text="▶  Start Recording")
                     stop_rec_btn.configure(state="disabled")
                     _set_lock("normal")
@@ -685,42 +746,56 @@ def run_tool():
 
                 safe_after(win, 0, _on_success)
 
-                # Store log_file ref so stop_recording can close and clean up
-                recording_proc._log_file = log_file
-                recording_proc._log_path = log_path
-
         threading.Thread(target=_verify_startup, daemon=True).start()
 
     def stop_recording():
-        nonlocal recording_proc, timer_running
-        if recording_proc is None:
+        """Stop FFmpeg in the background, then report what really happened."""
+        nonlocal timer_running, stopping
+        if recording_proc is None or stopping:
             return
+        proc = recording_proc
+        stopping = True
         timer_running = False
-        set_status("Stopping — finalising file…", "#FFA500")
-        try:
-            recording_proc.stdin.write(b"q")
-            recording_proc.stdin.flush()
-            recording_proc.wait(timeout=15)
-        except (OSError, BrokenPipeError, subprocess.TimeoutExpired):
-            recording_proc.kill()
-        # Close the log file handle and clean up temp log
-        lf = getattr(recording_proc, "_log_file", None)
-        if lf:
-            try:
-                lf.close()
-            except OSError:
-                pass
-        lp = getattr(recording_proc, "_log_path", None)
-        if lp:
-            try:
-                os.remove(lp)
-            except OSError:
-                pass
-        recording_proc = None
-        start_rec_btn.configure(state="normal")
         stop_rec_btn.configure(state="disabled")
+        set_status("Stopping — finalising file…", "#FFA500")
+
+        result = []
+        threading.Thread(
+            target=lambda: result.append(_finish_recording(proc, proc._out_file)),
+            daemon=True).start()
+
+        def _await_file():
+            if result:
+                _recording_ended(proc, *result[0])
+            else:
+                win.after(100, _await_file)
+
+        _await_file()
+
+    def _recording_ended(proc, ok, problem):
+        nonlocal recording_proc, stopping
+        recording_proc = None
+        stopping = False
+        try:
+            proc._log_file.close()
+        except OSError:
+            pass
+        if closing:
+            if not ok:
+                messagebox.showwarning("Recording not saved properly", problem, parent=win)
+            win.destroy()
+            return
+        start_rec_btn.configure(state="normal", text="▶  Start Recording")
         _set_lock("normal")
-        set_status("Recording saved.", "#4CAF50")
+        if ok:
+            set_status("Recording saved.", "#4CAF50")
+            try:
+                os.remove(proc._log_path)
+            except OSError:
+                pass
+        else:
+            set_status(problem, "red")
+            _show_ffmpeg_log(proc._log_path, "Recording Failed")
 
     def _set_lock(state):
         for w in _lockable_widgets:
@@ -1417,8 +1492,8 @@ def run_tool():
                     cap_result_label.configure(text=e, text_color="#FF6B6B"),
                     cap_btn.configure(state="normal", text="📷  Capture Screenshot"),
                 ))
-        except (OSError, subprocess.SubprocessError, ValueError) as e:
-            safe_after(win, 0, lambda: (
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            safe_after(win, 0, lambda e=exc: (
                 set_status(f"Error: {e}", "red"),
                 cap_btn.configure(state="normal", text="📷  Capture Screenshot"),
             ))
@@ -1786,9 +1861,12 @@ def run_tool():
     status_label.pack(side="bottom", pady=(0, 6))
 
     def on_close():
-        if recording_proc is not None:
-            stop_recording()
-        win.destroy()
+        nonlocal closing
+        if recording_proc is None:
+            win.destroy()
+            return
+        closing = True  # _recording_ended closes the window
+        stop_recording()
 
     win.protocol("WM_DELETE_WINDOW", on_close)
 
