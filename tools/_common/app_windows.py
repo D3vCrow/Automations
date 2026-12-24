@@ -14,6 +14,7 @@ from typing import Iterable, List
 import psutil
 
 _WM_CLOSE = 0x0010
+_SW_RESTORE = 9
 
 
 def _with_children(pid: int) -> List[int]:
@@ -70,4 +71,24 @@ def ask_to_close(pid: int) -> bool:
     return True
 
 
-__all__ = ["app_windows", "ask_to_close", "visible_windows"]
+def bring_to_front(pid: int) -> bool:
+    """Show the app's window above the others, also when it is minimized.
+
+    Returns:
+        False when the app has no visible window.
+    """
+    windows = app_windows(pid)
+    if not windows:
+        return False
+    user32 = ctypes.WinDLL("user32")
+    for function in (user32.IsIconic, user32.SetForegroundWindow):
+        function.argtypes = [wintypes.HWND]
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    front = windows[0]  # Windows lists the topmost window first
+    if user32.IsIconic(front):
+        user32.ShowWindow(front, _SW_RESTORE)
+    user32.SetForegroundWindow(front)
+    return True
+
+
+__all__ = ["app_windows", "ask_to_close", "bring_to_front", "visible_windows"]
