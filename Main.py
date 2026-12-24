@@ -17,6 +17,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Iterator, Optional
 
@@ -24,6 +25,7 @@ import customtkinter as ctk
 import psutil
 from tkinter import messagebox
 
+from tools._common.app_windows import app_windows, ask_to_close
 from tools._common.atomic_io import atomic_write_json, read_json
 from tools._common.logging import get_log_dir, get_logger
 from tools._common.ui_fast import run_in_steps
@@ -34,6 +36,10 @@ TOOL_FOLDER = BASE_DIR / "tools"
 FAVORITES_PATH = BASE_DIR / "favorites.json"
 TOOL_CACHE_PATH = BASE_DIR / "tool_cache.json"
 MAX_COLUMNS = 4
+# FFmpeg Studio may need up to 30 s to finish a video file.
+CLOSE_TIMEOUT_S = 35.0
+# An app that closed its window but is still saving gets this long.
+SAVE_TIMEOUT_S = 8.0
 
 log = get_logger("launcher")
 
@@ -221,6 +227,7 @@ class ToolboxApp(ctk.CTk):
         self.favorites: set[str] = self._load_favorites()
         # Process tracking: tool_id -> Popen (single-instance enforcement)
         self._tool_procs: dict[str, subprocess.Popen] = {}
+        self._closing = False
         # Reader threads that drain each subprocess's stderr into a file
         self._reader_threads: dict[str, threading.Thread] = {}
         # Cards are built once per tool, then only shown, hidden or moved.
@@ -531,6 +538,8 @@ class ToolboxApp(ctk.CTk):
 
     def _start_proc_reaper(self) -> None:
         """Poll every 500ms for exited children so we can surface crash toasts."""
+        if self._closing:
+            return  # tools end now because the launcher asked them to
         self._reap_dead_procs()
         try:
             self.after(500, self._start_proc_reaper)
@@ -550,6 +559,13 @@ class ToolboxApp(ctk.CTk):
             else:
                 log.info("tool %s exited cleanly pid=%d", tool_id, proc.pid)
 
+    def _display_name(self, tool_id: str) -> str:
+        """Return the tool's name as the cards show it."""
+        for t in self.all_tools:
+            if t.get("id") == tool_id:
+                return t.get("name") or tool_id
+        return tool_id
+
     def _notify_crash(self, tool_id: str, pid: int, rc: int) -> None:
         """Surface a crash to the user and point at the log file.
 
@@ -559,11 +575,7 @@ class ToolboxApp(ctk.CTk):
         - 3: Tool failed to load (import/syntax error)
         """
         log_file = self._log_path_for(tool_id, pid)
-        display_name = tool_id
-        for t in self.all_tools:
-            if t.get("id") == tool_id:
-                display_name = t.get("name") or tool_id
-                break
+        display_name = self._display_name(tool_id)
         log.warning("tool %s exited rc=%d pid=%d", tool_id, rc, pid)
 
         if rc == 3:
@@ -603,13 +615,53 @@ class ToolboxApp(ctk.CTk):
             log.warning("could not open %s: %s", path, exc)
 
     def _on_close(self) -> None:
-        """Terminate running tools (best effort) and exit cleanly."""
-        for tool_id, proc in list(self._tool_procs.items()):
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
+        """Close the open tools like their X button does, then exit."""
+        if self._closing:
+            return
+        running = {tid: p for tid, p in self._tool_procs.items() if p.poll() is None}
+        if running:
+            names = "\n".join(f"- {self._display_name(tid)}" for tid in running)
+            if not messagebox.askokcancel(
+                "Close the toolbox?",
+                f"These apps are open and will close too:\n\n{names}\n\n"
+                "A recording is stopped and saved first.",
+                parent=self, icon="warning", default="cancel",
+            ):
+                return
+        self._closing = True
+        self.withdraw()
+        for proc in running.values():
+            if not ask_to_close(proc.pid):
+                self._terminate(proc)
+        now = time.monotonic()
+        self._wait_for_tools(
+            {proc: now + SAVE_TIMEOUT_S for proc in running.values()},
+            now + CLOSE_TIMEOUT_S)
+
+    @staticmethod
+    def _terminate(proc: subprocess.Popen) -> None:
+        try:
+            proc.terminate()
+        except OSError as exc:
+            log.warning("could not end pid=%d: %s", proc.pid, exc)
+
+    def _wait_for_tools(self, save_until: dict[subprocess.Popen, float],
+                        deadline: float) -> None:
+        """Wait, hidden, until every tool has ended; end what does not."""
+        now = time.monotonic()
+        waiting: dict[subprocess.Popen, float] = {}
+        for proc, until in save_until.items():
+            if proc.poll() is not None:
+                continue
+            if app_windows(proc.pid):
+                until = now + SAVE_TIMEOUT_S  # the clock starts once the window is gone
+            if now >= min(until, deadline):
+                self._terminate(proc)
+            else:
+                waiting[proc] = until
+        if waiting:
+            self.after(200, lambda: self._wait_for_tools(waiting, deadline))
+            return
         try:
             self.destroy()
         except Exception:
