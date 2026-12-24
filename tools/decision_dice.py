@@ -22,7 +22,9 @@ import time
 import tkinter as tk
 import customtkinter as ctk
 from datetime import datetime
+from tkinter import messagebox
 
+from tools._common.atomic_io import read_json
 from tools._common.exceptions import narrow_excepts
 from tools._common.logging import get_logger
 
@@ -115,14 +117,7 @@ def build_pool(outcomes):
 # ─── Profile persistence ─────────────────────────────────────────────────────
 
 def load_profiles():
-    if os.path.exists(PROFILES_PATH):
-        try:
-            with open(PROFILES_PATH, "r") as f:
-                return json.load(f)
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-            # Corrupt or unreadable file → fall back to defaults.
-            pass
-    return dict(DEFAULT_PROFILES)
+    return read_json(PROFILES_PATH, default=None) or dict(DEFAULT_PROFILES)
 
 
 @narrow_excepts(OSError, TypeError)
@@ -140,14 +135,9 @@ def save_profiles(profiles):
 # ─── Journal persistence ─────────────────────────────────────────────────────
 
 def load_journal():
-    if os.path.exists(JOURNAL_PATH):
-        try:
-            with open(JOURNAL_PATH, "r") as f:
-                return json.load(f)
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-            # Corrupt or unreadable file → return empty history.
-            pass
-    return []
+    # A damaged file is kept as "decision_journal.json.corrupt", because the
+    # next roll writes a new journal.
+    return read_json(JOURNAL_PATH, default=None) or []
 
 
 @narrow_excepts(OSError, TypeError)
@@ -480,6 +470,9 @@ class App(ctk.CTkFrame):
         self.journal = load_journal()
         self.outcomes = [dict(o) for o in DEFAULT_OUTCOMES]
         self.current_profile = "Standard (45/45/5/5)"
+        if self.current_profile not in self.profiles:
+            self.current_profile = next(iter(self.profiles))
+        self._use_weights(self.current_profile)
         self.sound_enabled = True
 
         self._build_ui()
@@ -646,12 +639,14 @@ class App(ctk.CTkFrame):
 
     # ─── Profile management ───────────────────────────────────────────────────
 
+    def _use_weights(self, name):
+        """Roll with the saved weights of profile *name*."""
+        for outcome, weight in zip(self.outcomes, self.profiles[name]):
+            outcome["weight"] = weight
+
     def _on_profile_change(self, name):
         if name in self.profiles:
-            weights = self.profiles[name]
-            for i, w in enumerate(weights):
-                if i < len(self.outcomes):
-                    self.outcomes[i]["weight"] = w
+            self._use_weights(name)
             self.current_profile = name
             self._draw_prob_bar()
 
@@ -810,6 +805,11 @@ class App(ctk.CTkFrame):
         btn_row.pack(fill="x", padx=16, pady=(0, 12))
 
         def clear_journal():
+            if not self.journal or not messagebox.askyesno(
+                    "Clear Journal",
+                    f"Delete all {len(self.journal)} decisions?\n\nThis cannot be undone.",
+                    parent=win, icon="warning", default="no"):
+                return
             self.journal.clear()
             save_journal(self.journal)
             win.destroy()
@@ -1123,7 +1123,6 @@ def run_tool():
             root.mainloop()
     except Exception as e:  # noqa: BLE001 - boundary: surface any startup fault to UI
         log.exception("Decision Dice startup failed")
-        from tkinter import messagebox
         messagebox.showerror("Decision Dice", f"Startup error:\n{e}")
 
 

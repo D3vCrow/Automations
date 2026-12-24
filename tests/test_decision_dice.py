@@ -163,3 +163,26 @@ def test_play_sound_known_kind_spawns_daemon_thread(monkeypatch):
     for t in threading.enumerate():
         if t is not threading.main_thread():
             assert t.daemon
+
+
+# ---------- journal and profile safety ----------
+
+def test_damaged_journal_is_kept_for_rescue(tmp_path, monkeypatch):
+    path = tmp_path / "decision_journal.json"
+    path.write_text('[{"outcome": "YES"}, {"outc', encoding="utf-8")
+    monkeypatch.setattr(dd, "JOURNAL_PATH", str(path))
+    assert dd.load_journal() == []
+    dd.save_journal([{"outcome": "NO"}])
+    kept = tmp_path / "decision_journal.json.corrupt"
+    assert "YES" in kept.read_text(encoding="utf-8")
+
+
+def test_saved_weights_are_used(monkeypatch):
+    app_class = next(c for c in vars(dd).values()
+                     if isinstance(c, type) and "_use_weights" in vars(c))
+    app = object.__new__(app_class)
+    app.outcomes = [dict(o) for o in dd.DEFAULT_OUTCOMES]
+    app.profiles = {"Standard (45/45/5/5)": [10, 20, 30, 40]}
+    app._use_weights("Standard (45/45/5/5)")
+    assert [o["weight"] for o in app.outcomes] == [10, 20, 30, 40]
+    assert dd.DEFAULT_OUTCOMES[0]["weight"] == 45
