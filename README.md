@@ -31,8 +31,8 @@ file dropped into `tools/`; the launcher finds it, no registration needed.
 ### 🛡️ Network & Security
 - **Network Intrusion Detector Pro** — LAN device discovery (ARP scan + ping-sweep fallback), 5-level connection classification, passive ARP-spoof/MITM detection, threat sweeps (Flipper Zero, Tor, audio-spying), firewall blocking.
 - **Network Stability Monitor Pro** — live latency/health monitoring, 5-minute chart, incident timeline, and a Wi-Fi analyzer (active scan via the `WlanScan` API, channel scoring, evil-twin detection).
-- **Account Activity Monitor** — Windows Event Log timeline of account/logon/device/system changes, with a spy-check tab (camera/mic registry access, remote-tool and log-tampering detection).
-- **Security Audit** — one-shot 10-category system scan (startup, processes, ports, filesystem, DNS, accounts, Wi-Fi, USB, certs, event logs) with heavy noise reduction.
+- **Account Activity Monitor** — Windows Event Log timeline of account/logon/device/system changes, with a spy-check tab (which programs used the camera and microphone, remote-control tools, risky scheduled tasks, cleared logs).
+- **Security Audit** — one-shot 10-category system scan (startup, processes, ports, filesystem, DNS, accounts, Wi-Fi, USB, certs, event logs) that names what it could not check instead of calling it clean.
 - **Network Pattern Analyzer** — companion to the Stability Monitor: finds time-correlations and frequency patterns in exported incident data.
 
 ### 🖥️ System
