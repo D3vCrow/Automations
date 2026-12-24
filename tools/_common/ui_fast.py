@@ -15,6 +15,7 @@ from typing import Any, Iterator
 
 import customtkinter as ctk
 
+from tools._common import ui_theme as theme
 from tools._common.threadsafe import safe_after
 
 
@@ -48,8 +49,8 @@ def fast_label(
     text: str,
     size: int,
     *,
-    color: str = "#FFFFFF",
-    bg: str = "#1e1e1e",
+    color: str = theme.TEXT,
+    bg: str = theme.SURFACE,
     bold: bool = False,
     wraplength: int = 0,
 ) -> tk.Label:
@@ -69,7 +70,7 @@ def fast_label(
     """
     scale = ctk.ScalingTracker.get_widget_scaling(parent)
     # A negative Tk font size means pixels, which is what CustomTkinter uses.
-    font = ("Segoe UI", -round(size * scale), "bold" if bold else "normal")
+    font = (theme.FONT_FAMILY, -round(size * scale), "bold" if bold else "normal")
     return tk.Label(
         parent, text=text, font=font, fg=color, bg=bg, bd=0, padx=0, pady=0,
         justify="left", anchor="w", wraplength=round(wraplength * scale),

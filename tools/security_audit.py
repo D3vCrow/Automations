@@ -31,12 +31,13 @@ except ImportError:
     import tkinter as tk
     from tkinter import ttk
 
+from tools._common import ui_theme as theme
 from tools._common.exceptions import narrow_excepts
 from tools._common.fast_procs import list_processes
 from tools._common.logging import get_logger
 
 TOOL_NAME = "Security Audit"
-TOOL_DESCRIPTION = "Comprehensive security audit — checks startup, processes, ports, files, DNS, accounts, Wi-Fi, USB, browser, event logs"
+TOOL_DESCRIPTION = "Checks startup items, ports, accounts, Wi-Fi and more for risks."
 log = get_logger(__name__)
 
 _CREATE_NO_WINDOW = 0x08000000
@@ -1319,13 +1320,13 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
         # Admin badge
         admin = is_admin()
-        badge_color = "#28a745" if admin else "#ffc107"
+        badge_color = theme.GOOD if admin else theme.WARN
         badge_text = "ADMIN" if admin else "USER MODE"
-        ctk.CTkLabel(top, text=f" {badge_text} ", font=("Segoe UI", 10, "bold"),
-                     fg_color=badge_color, text_color="#000000", corner_radius=4).pack(side="left", padx=(4, 8))
+        ctk.CTkLabel(top, text=f" {badge_text} ", font=("Segoe UI", 12, "bold"),
+                     fg_color=badge_color, text_color=theme.INK, corner_radius=4).pack(side="left", padx=(4, 8))
 
-        self.btn_scan = ctk.CTkButton(top, text="▶  Run Full Audit", fg_color="#28a745",
-                                       hover_color="#218838", width=140, command=self.start_scan)
+        self.btn_scan = ctk.CTkButton(top, text="▶  Run Full Audit", fg_color=theme.ACCENT,
+                                       hover_color=theme.ACCENT_HOVER, width=140, command=self.start_scan)
         self.btn_scan.pack(side="left", padx=4)
 
         ctk.CTkButton(top, text="Save Baseline", width=100,
@@ -1339,7 +1340,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         self.progress_bar.set(0)
 
         self.status_label = ctk.CTkLabel(top, text="Ready — click Run Full Audit",
-                                          font=("Segoe UI", 10))
+                                          font=("Segoe UI", 12))
         self.status_label.pack(side="left", padx=8)
 
         # ── Tabs ──
@@ -1362,11 +1363,11 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         scroll.pack(fill="both", expand=True, padx=4, pady=4)
 
         # Overall threat score
-        self.threat_frame = ctk.CTkFrame(scroll, fg_color="#1e1e1e", corner_radius=10)
+        self.threat_frame = ctk.CTkFrame(scroll, fg_color=theme.SURFACE, corner_radius=10)
         self.threat_frame.pack(fill="x", padx=6, pady=(6, 10))
         self.threat_label = ctk.CTkLabel(self.threat_frame, text="  NOT SCANNED YET  ",
                                           font=("Segoe UI", 18, "bold"),
-                                          text_color="#888888")
+                                          text_color=theme.TEXT_FAINT)
         self.threat_label.pack(pady=12)
 
         # Category cards grid (2 columns x 5 rows)
@@ -1380,7 +1381,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
             row = idx // 2
             col = idx % 2
 
-            card = ctk.CTkFrame(card_grid, fg_color="#1e1e1e", corner_radius=8)
+            card = ctk.CTkFrame(card_grid, fg_color=theme.SURFACE, corner_radius=8)
             card.grid(row=row, column=col, padx=6, pady=4, sticky="nsew")
             card_grid.rowconfigure(row, weight=1)
 
@@ -1391,13 +1392,13 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                          font=("Segoe UI", 12, "bold")).pack(side="left")
 
             badge = ctk.CTkLabel(header, text=" PENDING ",
-                                  font=("Segoe UI", 9, "bold"),
-                                  fg_color="#555555", text_color="#cccccc",
+                                  font=("Segoe UI", 11, "bold"),
+                                  fg_color=theme.CONTROL, text_color=theme.TEXT,
                                   corner_radius=4)
             badge.pack(side="right")
 
             count_lbl = ctk.CTkLabel(card, text="Not scanned",
-                                      font=("Segoe UI", 10), text_color="#888888")
+                                      font=("Segoe UI", 12), text_color=theme.TEXT_FAINT)
             count_lbl.pack(anchor="w", padx=12, pady=(0, 8))
 
             self.dash_cards[key] = {"badge": badge, "count": count_lbl, "card": card}
@@ -1411,7 +1412,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         filter_bar = ctk.CTkFrame(f)
         filter_bar.pack(fill="x", padx=6, pady=(6, 2))
 
-        ctk.CTkLabel(filter_bar, text="Category:", font=("Segoe UI", 10)).pack(side="left", padx=(4, 4))
+        ctk.CTkLabel(filter_bar, text="Category:", font=("Segoe UI", 12)).pack(side="left", padx=(4, 4))
 
         self.cat_var = tk.StringVar(value="ALL")
         cat_menu = ctk.CTkOptionMenu(filter_bar, variable=self.cat_var,
@@ -1419,19 +1420,19 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                                       width=180, command=lambda _: self._refresh_details())
         cat_menu.pack(side="left", padx=4)
 
-        ctk.CTkLabel(filter_bar, text="Severity:", font=("Segoe UI", 10)).pack(side="left", padx=(12, 4))
+        ctk.CTkLabel(filter_bar, text="Severity:", font=("Segoe UI", 12)).pack(side="left", padx=(12, 4))
 
         self.sev_vars = {}
-        for sev, color in [("CRITICAL", "#dc3545"), ("WARN", "#ffc107"), ("INFO", "#6c757d")]:
+        for sev, color in [("CRITICAL", theme.BAD), ("WARN", theme.WARN), ("INFO", theme.TEXT_FAINT)]:
             var = tk.BooleanVar(value=True)
             self.sev_vars[sev] = var
             ctk.CTkCheckBox(filter_bar, text=sev, variable=var,
-                           text_color=color, font=("Segoe UI", 10),
+                           text_color=color, font=("Segoe UI", 12),
                            command=self._refresh_details, width=80).pack(side="left", padx=2)
 
         # Finding count
         self.finding_count_label = ctk.CTkLabel(filter_bar, text="",
-                                                 font=("Segoe UI", 10), text_color="#888888")
+                                                 font=("Segoe UI", 12), text_color=theme.TEXT_FAINT)
         self.finding_count_label.pack(side="right", padx=8)
 
         # Scrollable findings list
@@ -1440,7 +1441,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
         self.details_placeholder = ctk.CTkLabel(self.details_scroll,
             text="Run a scan to see findings here.",
-            font=("Segoe UI", 12), text_color="#666666")
+            font=("Segoe UI", 12), text_color=theme.TEXT_FAINT)
         self.details_placeholder.pack(pady=40)
 
     # ── Baseline ──
@@ -1451,7 +1452,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         scroll.pack(fill="both", expand=True, padx=6, pady=4)
 
         # Baseline info
-        self.bl_info_frame = ctk.CTkFrame(scroll, fg_color="#1e1e1e", corner_radius=8)
+        self.bl_info_frame = ctk.CTkFrame(scroll, fg_color=theme.SURFACE, corner_radius=8)
         self.bl_info_frame.pack(fill="x", padx=6, pady=6)
 
         bl = self.engine.state.get("baseline")
@@ -1461,7 +1462,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
             bl_text = "No baseline saved yet. Run a scan first, then click 'Save Baseline'."
 
         self.bl_info_label = ctk.CTkLabel(self.bl_info_frame, text=bl_text,
-                                           font=("Segoe UI", 11), justify="left")
+                                           font=("Segoe UI", 12), justify="left")
         self.bl_info_label.pack(padx=12, pady=10, anchor="w")
 
         btn_row = ctk.CTkFrame(scroll, fg_color="transparent")
@@ -1469,7 +1470,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         ctk.CTkButton(btn_row, text="Save Current as Baseline", width=180,
                       command=self.save_baseline).pack(side="left", padx=4)
         ctk.CTkButton(btn_row, text="Clear Baseline", width=120,
-                      fg_color="#dc3545", hover_color="#c82333",
+                      fg_color=theme.DANGER, hover_color=theme.DANGER_HOVER,
                       command=self.clear_baseline).pack(side="left", padx=4)
 
         # Diff view
@@ -1481,7 +1482,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
         self.diff_placeholder = ctk.CTkLabel(self.diff_scroll,
             text="Run a scan with a saved baseline to see changes.",
-            font=("Segoe UI", 10), text_color="#666666")
+            font=("Segoe UI", 12), text_color=theme.TEXT_FAINT)
         self.diff_placeholder.pack(pady=10)
 
     # ── Scanning ──
@@ -1498,7 +1499,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
         # Reset dashboard cards
         for key, card_data in self.dash_cards.items():
-            card_data["badge"].configure(text=" SCANNING ", fg_color="#3a7ebf", text_color="#ffffff")
+            card_data["badge"].configure(text=" SCANNING ", fg_color=theme.ACCENT, text_color=theme.TEXT)
             card_data["count"].configure(text="...")
 
         threading.Thread(target=self._scan_worker, daemon=True).start()
@@ -1572,16 +1573,16 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                 # Update overall threat
                 if crits > 0:
                     self.threat_label.configure(text="  ⚠️ ISSUES FOUND — REVIEW CRITICAL FINDINGS  ",
-                                                text_color="#dc3545")
-                    self.threat_frame.configure(fg_color="#2a1215")
+                                                text_color=theme.BAD)
+                    self.threat_frame.configure(fg_color=theme.BAD_TINT)
                 elif warns > 0:
                     self.threat_label.configure(text="  ⚡ WARNINGS — REVIEW RECOMMENDED  ",
-                                                text_color="#ffc107")
-                    self.threat_frame.configure(fg_color="#2a2515")
+                                                text_color=theme.WARN)
+                    self.threat_frame.configure(fg_color=theme.WARN_TINT)
                 else:
                     self.threat_label.configure(text="  ✅ SYSTEM LOOKS CLEAN  ",
-                                                text_color="#28a745")
-                    self.threat_frame.configure(fg_color="#152a17")
+                                                text_color=theme.GOOD)
+                    self.threat_frame.configure(fg_color=theme.GOOD_TINT)
 
                 # Save scan results
                 self.engine.state["last_scan"] = now_ts()
@@ -1608,14 +1609,14 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
         # Determine status
         if crits > 0:
-            card["badge"].configure(text=" FAIL ", fg_color="#dc3545", text_color="#ffffff")
-            card["card"].configure(fg_color="#2a1215")
+            card["badge"].configure(text=" FAIL ", fg_color=theme.DANGER, text_color=theme.TEXT)
+            card["card"].configure(fg_color=theme.BAD_TINT)
         elif warns > 0:
-            card["badge"].configure(text=" WARN ", fg_color="#ffc107", text_color="#000000")
-            card["card"].configure(fg_color="#2a2515")
+            card["badge"].configure(text=" WARN ", fg_color=theme.WARN, text_color=theme.INK)
+            card["card"].configure(fg_color=theme.WARN_TINT)
         else:
-            card["badge"].configure(text=" PASS ", fg_color="#28a745", text_color="#ffffff")
-            card["card"].configure(fg_color="#152a17")
+            card["badge"].configure(text=" PASS ", fg_color=theme.GOOD_FILL, text_color=theme.TEXT)
+            card["card"].configure(fg_color=theme.GOOD_TINT)
 
         # Count text
         parts = []
@@ -1670,18 +1671,18 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         if not filtered:
             ctk.CTkLabel(self.details_scroll,
                 text="No findings match current filters." if self.all_findings else "Run a scan first.",
-                font=("Segoe UI", 11), text_color="#666666").pack(pady=20)
+                font=("Segoe UI", 12), text_color=theme.TEXT_FAINT).pack(pady=20)
             return
 
         # Render finding cards
-        sev_colors = {"CRITICAL": "#dc3545", "WARN": "#ffc107", "INFO": "#6c757d"}
-        sev_bg = {"CRITICAL": "#2a1215", "WARN": "#2a2515", "INFO": "#1e1e1e"}
+        sev_colors = {"CRITICAL": theme.BAD, "WARN": theme.WARN, "INFO": theme.TEXT_FAINT}
+        sev_bg = {"CRITICAL": theme.BAD_TINT, "WARN": theme.WARN_TINT, "INFO": theme.SURFACE}
 
         for f in filtered:
             is_new = bl_keys and f.key() not in bl_keys
 
             card = ctk.CTkFrame(self.details_scroll,
-                                fg_color=sev_bg.get(f.severity, "#1e1e1e"),
+                                fg_color=sev_bg.get(f.severity, theme.SURFACE),
                                 corner_radius=6)
             card.pack(fill="x", padx=4, pady=2)
 
@@ -1690,31 +1691,32 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
             header.pack(fill="x", padx=8, pady=(6, 0))
 
             ctk.CTkLabel(header, text=f" {f.severity} ",
-                         font=("Segoe UI", 9, "bold"),
-                         fg_color=sev_colors.get(f.severity, "#666"),
-                         text_color="#ffffff" if f.severity != "WARN" else "#000000",
+                         font=("Segoe UI", 11, "bold"),
+                         fg_color=sev_colors.get(f.severity, theme.CONTROL),
+                         text_color=theme.INK,
                          corner_radius=3).pack(side="left", padx=(0, 6))
 
             ctk.CTkLabel(header, text=f.title,
-                         font=("Segoe UI", 11, "bold")).pack(side="left")
+                         font=("Segoe UI", 12, "bold")).pack(side="left")
 
             if is_new:
                 ctk.CTkLabel(header, text=" NEW ",
-                             font=("Segoe UI", 8, "bold"),
-                             fg_color="#17a2b8", text_color="#ffffff",
+                             font=("Segoe UI", 11, "bold"),
+                             fg_color=theme.ACCENT, text_color=theme.TEXT,
                              corner_radius=3).pack(side="left", padx=6)
 
             # Detail
             if f.detail:
-                ctk.CTkLabel(card, text=f.detail, font=("Segoe UI", 9),
-                             text_color="#aaaaaa", justify="left",
-                             wraplength=0).pack(fill="x", padx=12, pady=(2, 0), anchor="w")
+                ctk.CTkLabel(card, text=f.detail, font=("Segoe UI", 11),
+                             text_color=theme.TEXT_MUTED, justify="left", anchor="w",
+                             wraplength=880).pack(fill="x", padx=12, pady=(2, 0), anchor="w")
 
             # Remediation
             if f.remediation:
                 ctk.CTkLabel(card, text=f"💡 {f.remediation}",
-                             font=("Segoe UI", 9), text_color="#5bc0de",
-                             justify="left", wraplength=0).pack(fill="x", padx=12, pady=(2, 6), anchor="w")
+                             font=("Segoe UI", 11), text_color=theme.INFO,
+                             justify="left", anchor="w", wraplength=880).pack(
+                                 fill="x", padx=12, pady=(2, 6), anchor="w")
             else:
                 # Small bottom padding
                 ctk.CTkFrame(card, height=4, fg_color="transparent").pack()
@@ -1727,7 +1729,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         bl = self.engine.state.get("baseline")
         if not bl:
             ctk.CTkLabel(self.diff_scroll, text="No baseline saved.",
-                         font=("Segoe UI", 10), text_color="#666666").pack(pady=10)
+                         font=("Segoe UI", 12), text_color=theme.TEXT_FAINT).pack(pady=10)
             return
 
         bl_keys = set(bl.get("finding_keys", []))
@@ -1744,27 +1746,27 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
         if not new_keys and not resolved_keys:
             ctk.CTkLabel(self.diff_scroll, text="✅ No changes since baseline.",
-                         font=("Segoe UI", 11), text_color="#28a745").pack(pady=10)
+                         font=("Segoe UI", 12), text_color=theme.GOOD).pack(pady=10)
             return
 
         if new_keys:
             ctk.CTkLabel(self.diff_scroll, text=f"🆕 New Findings ({len(new_keys)})",
-                         font=("Segoe UI", 11, "bold"), text_color="#17a2b8").pack(
+                         font=("Segoe UI", 12, "bold"), text_color=theme.INFO).pack(
                              anchor="w", padx=6, pady=(6, 2))
             for f in self.all_findings:
                 if f.key() in new_keys:
-                    row = ctk.CTkFrame(self.diff_scroll, fg_color="#1a2a2e", corner_radius=4)
+                    row = ctk.CTkFrame(self.diff_scroll, fg_color=theme.INFO_TINT, corner_radius=4)
                     row.pack(fill="x", padx=8, pady=1)
-                    sev_colors = {"CRITICAL": "#dc3545", "WARN": "#ffc107", "INFO": "#6c757d"}
+                    sev_colors = {"CRITICAL": theme.BAD, "WARN": theme.WARN, "INFO": theme.TEXT_FAINT}
                     ctk.CTkLabel(row, text=f" {f.severity} ",
-                                 font=("Segoe UI", 8, "bold"),
-                                 fg_color=sev_colors.get(f.severity, "#666"),
-                                 text_color="#fff", corner_radius=2).pack(side="left", padx=(6, 4), pady=3)
-                    ctk.CTkLabel(row, text=f.title, font=("Segoe UI", 9)).pack(side="left", pady=3)
+                                 font=("Segoe UI", 11, "bold"),
+                                 fg_color=sev_colors.get(f.severity, theme.CONTROL),
+                                 text_color=theme.INK, corner_radius=2).pack(side="left", padx=(6, 4), pady=3)
+                    ctk.CTkLabel(row, text=f.title, font=("Segoe UI", 11)).pack(side="left", pady=3)
 
         if resolved_keys:
             ctk.CTkLabel(self.diff_scroll, text=f"✅ Resolved ({len(resolved_keys)})",
-                         font=("Segoe UI", 11, "bold"), text_color="#28a745").pack(
+                         font=("Segoe UI", 12, "bold"), text_color=theme.GOOD).pack(
                              anchor="w", padx=6, pady=(10, 2))
             bl_findings = bl.get("findings", [])
             for bf in bl_findings:
@@ -1772,14 +1774,14 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                     f"{bf['category']}|{bf['title']}|{bf.get('detail','')[:120]}".encode()
                 ).hexdigest()[:16]
                 if bkey in resolved_keys:
-                    row = ctk.CTkFrame(self.diff_scroll, fg_color="#1a2e1a", corner_radius=4)
+                    row = ctk.CTkFrame(self.diff_scroll, fg_color=theme.GOOD_TINT, corner_radius=4)
                     row.pack(fill="x", padx=8, pady=1)
                     ctk.CTkLabel(row, text=" RESOLVED ",
-                                 font=("Segoe UI", 8, "bold"),
-                                 fg_color="#28a745", text_color="#fff",
+                                 font=("Segoe UI", 11, "bold"),
+                                 fg_color=theme.GOOD_FILL, text_color=theme.TEXT,
                                  corner_radius=2).pack(side="left", padx=(6, 4), pady=3)
                     ctk.CTkLabel(row, text=bf.get("title", ""),
-                                 font=("Segoe UI", 9)).pack(side="left", pady=3)
+                                 font=("Segoe UI", 11)).pack(side="left", pady=3)
 
     # ── Actions ──
 
@@ -1841,8 +1843,7 @@ def run_tool():
 
 
 if __name__ == "__main__":
-    ctk.set_appearance_mode("dark")
-    ctk.set_default_color_theme("blue")
+    theme.apply_app_theme()
     root = ctk.CTk()
     root.title("Security Audit")
     root.geometry("1200x750")

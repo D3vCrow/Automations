@@ -1,14 +1,12 @@
-"""Shared ttk styling for the toolbox dark palette.
+"""The look of the toolbox: one dark palette for the launcher and every tool.
 
-Every tool currently sets up its own ``ttk.Style()`` with nearly-identical
-Treeview colours (see audits/2026-04-17-debt-review.md §B0). This module
-centralises the dark palette so a palette tweak touches one file instead
-of ten.
+Greys carry the layout, one blue marks the main action, and green, amber and
+red are kept for status. Change a colour here and it changes everywhere.
 
-Typical use inside a tool's ``_build_ui``::
-
-    from tools._common.ui_theme import apply_dark_treeview_style
-    apply_dark_treeview_style(self)
+* :func:`apply_app_theme` sets the CustomTkinter defaults. The launcher and
+  ``tools._runner`` call it before the first window is built.
+* :func:`apply_dark_treeview_style` does the same for the plain ttk widgets
+  (tables, dropdowns, scrollbars). Call it in a tool's ``_build_ui``.
 """
 
 from __future__ import annotations
@@ -16,17 +14,135 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from tkinter import ttk
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from tools._common.verdict import VerdictState, contrast_text_color, state_style
 
-# Colours match the customtkinter "dark blue" preset already used by the
-# toolbox. Keep the constants so callers can reference the same palette
-# when configuring non-Treeview widgets.
-TREE_BG: str = "#2b2b2b"
-TREE_FG: str = "white"
-TREE_HEADING_BG: str = "#565b5e"
-TREE_HEADING_FONT: tuple[str, int, str] = ("Arial", 10, "bold")
+# --- Surfaces, from the back to the front ---
+BG = "#161616"             # window
+PANEL = "#1c1c1c"          # frames and tab pages on the window
+INSET = "#131313"          # sunk areas: charts, logs, tables, text fields
+SURFACE = "#262626"        # cards
+SURFACE_ALT = INSET        # older name, used by the network dashboards
+CONTROL = "#363636"        # buttons and dropdowns
+CONTROL_HOVER = "#454545"
+BORDER = "#3a3a3a"
+
+# --- Text; every one is readable (contrast 4.5 or more) on a card ---
+TEXT = "#ececec"
+TEXT_MUTED = "#b4b4b4"     # descriptions
+TEXT_FAINT = "#949494"     # hints, units, times
+TEXT_OFF = "#7a7a7a"       # what cannot be used now
+INK = "#111111"            # text on an amber or yellow fill
+
+# --- The one accent, and the button that destroys something ---
+ACCENT = "#2f74b5"
+ACCENT_HOVER = "#255d92"
+DANGER = "#b93a3a"
+DANGER_HOVER = "#942b2b"
+
+# --- Status: as text, as a fill under white text, as a quiet background ---
+GOOD, WARN, BAD, INFO = "#5bbf60", "#f9a825", "#ef6b68", "#5aa9e6"
+GOOD_FILL, GOOD_FILL_HOVER = "#2e7d32", "#256428"
+GOOD_TINT, WARN_TINT, BAD_TINT, INFO_TINT = "#1c2a1e", "#30270f", "#351d1e", "#1a2836"
+
+# --- Type; sizes are pixels in CustomTkinter widgets ---
+FONT_FAMILY = "Segoe UI"
+SMALL, BODY = 11, 12       # nothing readable is smaller than SMALL
+
+TREE_BG: str = INSET
+TREE_FG: str = TEXT
+TREE_HEADING_BG: str = CONTROL
+TREE_HEADING_FONT: tuple[str, int, str] = (FONT_FAMILY, 9, "bold")
+TREE_ROW_HEIGHT = 25
+
+
+def _ctk_defaults() -> Dict[str, Dict[str, Any]]:
+    """Return what differs from CustomTkinter's own "blue" theme."""
+    return {
+        "CTk": {"fg_color": BG},
+        "CTkToplevel": {"fg_color": BG},
+        "CTkFrame": {"fg_color": PANEL, "top_fg_color": PANEL, "border_color": BORDER},
+        # A plain button is grey. The main action gets fg_color=ACCENT.
+        "CTkButton": {"fg_color": CONTROL, "hover_color": CONTROL_HOVER,
+                      "border_color": BORDER, "text_color": TEXT,
+                      "text_color_disabled": TEXT_OFF},
+        "CTkLabel": {"text_color": TEXT},
+        "CTkEntry": {"border_width": 1, "fg_color": INSET, "border_color": "#4a4a4a",
+                     "text_color": TEXT, "placeholder_text_color": TEXT_FAINT},
+        "CTkCheckBox": {"border_width": 2, "fg_color": ACCENT, "hover_color": ACCENT_HOVER,
+                        "border_color": "#6e6e6e", "checkmark_color": "#ffffff", "text_color": TEXT},
+        "CTkSwitch": {"fg_color": CONTROL, "progress_color": ACCENT, "text_color": TEXT},
+        "CTkRadioButton": {"border_width_unchecked": 2, "fg_color": ACCENT,
+                           "hover_color": ACCENT_HOVER, "border_color": "#6e6e6e",
+                           "text_color": TEXT},
+        "CTkProgressBar": {"fg_color": CONTROL, "progress_color": ACCENT},
+        "CTkSlider": {"fg_color": CONTROL, "progress_color": ACCENT,
+                      "button_color": "#d0d0d0", "button_hover_color": "#ffffff"},
+        "CTkOptionMenu": {"fg_color": CONTROL, "button_color": CONTROL,
+                          "button_hover_color": CONTROL_HOVER, "text_color": TEXT},
+        "CTkComboBox": {"border_width": 1, "fg_color": INSET, "border_color": "#4a4a4a",
+                        "button_color": CONTROL, "button_hover_color": CONTROL_HOVER,
+                        "text_color": TEXT},
+        "CTkScrollbar": {"button_color": "#4a4a4a", "button_hover_color": "#5e5e5e"},
+        "CTkSegmentedButton": {"fg_color": SURFACE, "selected_color": ACCENT,
+                               "selected_hover_color": ACCENT_HOVER,
+                               "unselected_color": SURFACE,
+                               "unselected_hover_color": CONTROL_HOVER, "text_color": TEXT},
+        "CTkTextbox": {"fg_color": INSET, "border_color": BORDER, "text_color": TEXT,
+                       "scrollbar_button_color": "#4a4a4a",
+                       "scrollbar_button_hover_color": "#5e5e5e"},
+        "CTkScrollableFrame": {"label_fg_color": SURFACE},
+        "DropdownMenu": {"fg_color": SURFACE, "hover_color": CONTROL_HOVER, "text_color": TEXT},
+    }
+
+
+def apply_app_theme() -> None:
+    """Give CustomTkinter the toolbox look. Call it before the first window."""
+    import customtkinter as ctk
+
+    ctk.set_appearance_mode("Dark")
+    ctk.set_default_color_theme("blue")
+    theme = ctk.ThemeManager.theme
+    for widget, values in _ctk_defaults().items():
+        theme[widget].update(values)
+    theme["CTkFont"].update({"family": FONT_FAMILY, "size": 13})
+
+
+def attach_popup(window: Any, parent: Any) -> None:
+    """Keep the popup *window* above *parent*, with a dark title bar.
+
+    ``transient`` makes Windows build a new frame for the window. That one
+    starts light, so CustomTkinter's own dark setting is lost and set again here.
+    """
+    window.transient(parent)
+
+    def paint() -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        try:
+            user32, dwm = ctypes.WinDLL("user32"), ctypes.WinDLL("dwmapi")
+            user32.GetParent.restype = wintypes.HWND
+            user32.GetParent.argtypes = [wintypes.HWND]
+            user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND] + [ctypes.c_int] * 4 + [wintypes.UINT]
+            frame = user32.GetParent(window.winfo_id())
+            on = ctypes.c_int(1)
+            for dark_mode in (20, 19):  # 19 on Windows 10 before version 2004
+                if dwm.DwmSetWindowAttribute(wintypes.HWND(frame), dark_mode,
+                                             ctypes.byref(on), ctypes.sizeof(on)) == 0:
+                    break
+            # Same size and place, but draw the frame again.
+            no_size, no_move, no_order, no_focus, frame_changed = 1, 2, 4, 0x10, 0x20
+            user32.SetWindowPos(frame, None, 0, 0, 0, 0,
+                                no_size | no_move | no_order | no_focus | frame_changed)
+        except (AttributeError, OSError, RuntimeError):
+            pass  # Not Windows, or the popup is closed already: only the colour is lost.
+        except Exception as exc:  # noqa: BLE001
+            if type(exc).__name__ != "TclError":
+                raise
+
+    window.after(60, paint)  # CustomTkinter shows the window after 5 ms
 
 
 def apply_dark_treeview_style(
@@ -55,20 +171,49 @@ def apply_dark_treeview_style(
         # default theme is still usable, so carry on.
         pass
 
+    # "clam" draws light 3-D edges; giving every edge the fill colour hides them.
+    def flat(fill: str) -> Dict[str, str]:
+        return dict(background=fill, bordercolor=fill, lightcolor=fill, darkcolor=fill)
+
     style.configure(
         "Treeview",
-        background=TREE_BG,
+        **{**flat(TREE_BG), "bordercolor": BORDER},
         foreground=TREE_FG,
         fieldbackground=TREE_BG,
         borderwidth=0,
+        rowheight=TREE_ROW_HEIGHT,
+        font=(FONT_FAMILY, 9),
     )
+    style.map("Treeview", background=[("selected", ACCENT)], foreground=[("selected", "#ffffff")])
     style.configure(
         "Treeview.Heading",
-        background=TREE_HEADING_BG,
+        **flat(TREE_HEADING_BG),
         foreground=TREE_FG,
         relief="flat",
         font=TREE_HEADING_FONT,
+        padding=(6, 4),
     )
+    style.map("Treeview.Heading", background=[("active", CONTROL_HOVER)])
+
+    for bar in ("Vertical.TScrollbar", "Horizontal.TScrollbar"):
+        style.configure(bar, **{**flat("#4a4a4a"), "bordercolor": PANEL},
+                        troughcolor=PANEL, arrowcolor=TEXT_MUTED, relief="flat")
+        style.map(bar, background=[("disabled", PANEL), ("active", "#5e5e5e")],
+                  arrowcolor=[("disabled", PANEL)])
+
+    style.configure("TCombobox", **{**flat(CONTROL), "bordercolor": BORDER},
+                    fieldbackground=INSET, foreground=TEXT, arrowcolor=TEXT, padding=4)
+    style.map("TCombobox", fieldbackground=[("readonly", INSET)],
+              foreground=[("readonly", TEXT)], background=[("active", CONTROL_HOVER)],
+              selectbackground=[("readonly", INSET)], selectforeground=[("readonly", TEXT)])
+    style.configure("TSeparator", background=BORDER)
+
+    # The open list of a dropdown is a classic Tk listbox, set through options.
+    root = getattr(style, "master", None)
+    if root is not None:
+        for option, value in (("background", SURFACE), ("foreground", TEXT),
+                              ("selectBackground", ACCENT), ("selectForeground", "#ffffff")):
+            root.option_add(f"*TCombobox*Listbox.{option}", value)
     return style
 
 
@@ -79,32 +224,19 @@ def apply_dark_treeview_style(
 # for the network dashboards' card/chart surfaces. The five *status* colours
 # are NOT redefined here — they are the verdict states from
 # :mod:`tools._common.verdict`, so the plain-language banner, the metric cards
-# and the live chart all read from one palette. Everything else is a semantic
-# token, so a future light theme is a value swap, not a screen-by-screen rewrite.
+# and the live chart all read from one palette.
 # ---------------------------------------------------------------------------
-
-# surfaces / text (dark theme)
-BG = "#121212"
-SURFACE = "#1e1e1e"
-SURFACE_ALT = "#1a1a1a"
-BORDER = "#2a2a2a"
-TEXT = "#f1f1f1"
-TEXT_MUTED = "#9a9a9a"
-TEXT_FAINT = "#6a6a6a"
-
-# typography
-FONT_FAMILY = "Segoe UI"
 
 # On-dark text/accent variant of each status hue. The verdict fills are tuned
 # for a solid banner background under contrast text; as thin text on a near-black
 # card the darker green/blue/red read muddy, so text uses a lifted variant of the
 # SAME hue. Fills (pills, banner, chart band) stay exactly the verdict palette.
 _ON_DARK_TEXT = {
-    VerdictState.GRAY: "#8a8a8a",
-    VerdictState.GREEN: "#5bbf60",
-    VerdictState.BLUE: "#5aa9e6",
-    VerdictState.AMBER: "#f9a825",
-    VerdictState.RED: "#ef5350",
+    VerdictState.GRAY: TEXT_FAINT,
+    VerdictState.GREEN: GOOD,
+    VerdictState.BLUE: INFO,
+    VerdictState.AMBER: WARN,
+    VerdictState.RED: BAD,
 }
 
 # Metric-neutral card word per state. Distinct from the banner's short label
@@ -247,7 +379,7 @@ def draw_line_chart(canvas, series_list, width, height, show_legend=True,
             all_ts.append(t)
     if not all_ts:
         canvas.create_text(width // 2, height // 2, text="No data yet",
-                           fill="#666666", font=("Segoe UI", 10))
+                           fill=TEXT_FAINT, font=(FONT_FAMILY, 10))
         return
 
     t_min, t_max = min(all_ts), max(all_ts)
@@ -277,24 +409,24 @@ def draw_line_chart(canvas, series_list, width, height, show_legend=True,
     # Grid lines (horizontal)
     for i in range(5):
         y = mt + i * dh // 4
-        canvas.create_line(ml, y, ml + dw, y, fill="#333333", dash=(2, 4))
+        canvas.create_line(ml, y, ml + dw, y, fill=BORDER, dash=(2, 4))
         # Left axis labels
         val = left_hi - i * (left_hi - left_lo) / 4
         canvas.create_text(ml - 4, y, text=f"{val:.0f}", anchor="e",
-                           fill="#888888", font=("Segoe UI", 7))
+                           fill=TEXT_FAINT, font=(FONT_FAMILY, 8))
         # Right axis labels (only when a series uses the right axis)
         if has_right:
             val_r = right_hi - i * (right_hi - right_lo) / 4
             canvas.create_text(ml + dw + 4, y, text=f"{val_r:.0f}", anchor="w",
-                               fill="#888888", font=("Segoe UI", 7))
+                               fill=TEXT_FAINT, font=(FONT_FAMILY, 8))
 
     # Axis unit labels
     if left_unit:
         canvas.create_text(ml - 4, mt - 8, text=left_unit, anchor="e",
-                           fill="#888888", font=("Segoe UI", 7))
+                           fill=TEXT_FAINT, font=(FONT_FAMILY, 8))
     if has_right and right_unit:
         canvas.create_text(ml + dw + 4, mt - 8, text=right_unit, anchor="w",
-                           fill="#888888", font=("Segoe UI", 7))
+                           fill=TEXT_FAINT, font=(FONT_FAMILY, 8))
 
     # X-axis time labels (~5 labels)
     span = t_max - t_min
@@ -307,8 +439,8 @@ def draw_line_chart(canvas, series_list, width, height, show_legend=True,
         except (OSError, ValueError, OverflowError):
             lbl = ""
         canvas.create_text(x, mt + dh + 12, text=lbl,
-                           fill="#888888", font=("Segoe UI", 7))
-        canvas.create_line(x, mt, x, mt + dh, fill="#2a2a2a", dash=(1, 6))
+                           fill=TEXT_FAINT, font=(FONT_FAMILY, 8))
+        canvas.create_line(x, mt, x, mt + dh, fill=SURFACE, dash=(1, 6))
         t_cur += step
 
     # Threshold band + line, drawn under the series. The shaded zone above
@@ -324,7 +456,7 @@ def draw_line_chart(canvas, series_list, width, height, show_legend=True,
         tlabel = threshold.get("label", "")
         if tlabel:
             canvas.create_text(ml + dw - 2, ty - 5, text=tlabel, anchor="se",
-                               fill=red, font=("Segoe UI", 7))
+                               fill=status_style(VerdictState.RED).text, font=(FONT_FAMILY, 8))
 
     # Draw series
     for s in series_list:
@@ -350,8 +482,8 @@ def draw_line_chart(canvas, series_list, width, height, show_legend=True,
         for s in series_list:
             canvas.create_rectangle(lx, ly, lx + 10, ly + 8, fill=s["color"], outline="")
             canvas.create_text(lx + 14, ly + 4, text=s["label"], anchor="w",
-                               fill="#cccccc", font=("Segoe UI", 7))
-            lx += len(s["label"]) * 6 + 28
+                               fill=TEXT, font=(FONT_FAMILY, 8))
+            lx += len(s["label"]) * 7 + 30
 
 
 __all__ = [
@@ -359,15 +491,15 @@ __all__ = [
     "TREE_FG",
     "TREE_HEADING_BG",
     "TREE_HEADING_FONT",
+    "TREE_ROW_HEIGHT",
+    "apply_app_theme",
     "apply_dark_treeview_style",
-    "BG",
-    "SURFACE",
-    "SURFACE_ALT",
-    "BORDER",
-    "TEXT",
-    "TEXT_MUTED",
-    "TEXT_FAINT",
-    "FONT_FAMILY",
+    "BG", "PANEL", "INSET", "SURFACE", "SURFACE_ALT", "CONTROL", "CONTROL_HOVER", "BORDER",
+    "TEXT", "TEXT_MUTED", "TEXT_FAINT", "INK",
+    "ACCENT", "ACCENT_HOVER", "DANGER", "DANGER_HOVER",
+    "GOOD", "WARN", "BAD", "INFO", "GOOD_FILL", "GOOD_FILL_HOVER",
+    "GOOD_TINT", "WARN_TINT", "BAD_TINT", "INFO_TINT",
+    "FONT_FAMILY", "SMALL", "BODY",
     "StatusStyle",
     "status_style",
     "card_word",

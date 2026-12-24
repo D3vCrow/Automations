@@ -60,4 +60,4 @@ def test_dashboard_tokens_are_hex_and_distinct_from_treeview():
                   ui_theme.BORDER, ui_theme.TEXT, ui_theme.TEXT_MUTED,
                   ui_theme.TEXT_FAINT):
         assert token.startswith("#") and len(token) == 7
-    assert ui_theme.TREE_BG == "#2b2b2b"  # existing palette preserved
+    assert ui_theme.TREE_BG != ui_theme.SURFACE  # a table stands out from its card

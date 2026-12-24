@@ -43,6 +43,7 @@ except ImportError:
     _send2trash = None  # type: ignore
     _HAS_SEND2TRASH = False
 
+from tools._common import ui_theme as theme
 from tools._common.exceptions import narrow_excepts
 from tools._common.fast_walk import dir_size, first_symlink, walk_files
 from tools._common.logging import get_logger
@@ -51,7 +52,7 @@ from tools._common.threadsafe import safe_after
 
 # ──────────────────────────────────────────────
 TOOL_NAME = "System Cleaner Pro"
-TOOL_DESC = "Safely free disk space and optimise RAM — preview sizes before deleting"
+TOOL_DESCRIPTION = "Frees disk space and memory. Shows sizes before it deletes."
 log = get_logger(__name__)
 
 _CREATE_NO_WINDOW = 0x08000000
@@ -652,30 +653,30 @@ class App(ctk.CTkFrame):
         self.pack(fill="both", expand=True, padx=8, pady=8)
 
         # == Header bar ==
-        hdr = ctk.CTkFrame(self, height=52, corner_radius=8, fg_color="#1e2940")
+        hdr = ctk.CTkFrame(self, height=52, corner_radius=8, fg_color=theme.INFO_TINT)
         hdr.pack(fill="x", pady=(0, 8))
         hdr.pack_propagate(False)
 
         ctk.CTkLabel(
             hdr, text="System Cleaner Pro",
             font=ctk.CTkFont(size=16, weight="bold"),
-            text_color="#4fc3f7",
+            text_color=theme.INFO,
         ).pack(side="left", padx=14)
 
         # Uptime badge
         self._uptime_label = ctk.CTkLabel(
             hdr, text="Uptime: ...",
-            font=ctk.CTkFont(size=11),
-            text_color="#aaaaaa",
+            font=ctk.CTkFont(size=12),
+            text_color=theme.TEXT_MUTED,
         )
         self._uptime_label.pack(side="left", padx=(20, 0))
 
         # Admin badge
-        admin_color = "#4caf50" if self._is_admin else "#ff9800"
+        admin_color = theme.GOOD if self._is_admin else theme.WARN
         admin_text  = "Admin: YES" if self._is_admin else "Admin: NO (some items disabled)"
         ctk.CTkLabel(
             hdr, text=admin_text,
-            font=ctk.CTkFont(size=11),
+            font=ctk.CTkFont(size=12),
             text_color=admin_color,
         ).pack(side="right", padx=14)
 
@@ -709,8 +710,8 @@ class App(ctk.CTkFrame):
                 ctk.CTkLabel(
                     sec_frm,
                     text=f"  {section}",
-                    font=ctk.CTkFont(size=11, weight="bold"),
-                    text_color="#6688bb",
+                    font=ctk.CTkFont(size=12, weight="bold"),
+                    text_color=theme.INFO,
                     anchor="w",
                 ).pack(side="left")
 
@@ -719,7 +720,7 @@ class App(ctk.CTkFrame):
             bvar = tk.BooleanVar(value=not cat.get("permanent"))
             self._check_vars[key] = bvar
 
-            row = ctk.CTkFrame(scroll, corner_radius=6, fg_color="#1e1e2e")
+            row = ctk.CTkFrame(scroll, corner_radius=6, fg_color=theme.SURFACE)
             row.pack(fill="x", pady=2, padx=2)
 
             top = ctk.CTkFrame(row, fg_color="transparent")
@@ -738,19 +739,19 @@ class App(ctk.CTkFrame):
 
             lbl = ctk.CTkLabel(
                 top, text="...",
-                font=ctk.CTkFont(size=11),
-                text_color="#aaaaaa",
+                font=ctk.CTkFont(size=12),
+                text_color=theme.TEXT_MUTED,
                 width=80,
                 anchor="e",
             )
             lbl.pack(side="right")
             self._size_labels[key] = lbl
 
-            desc_color = "#888888" if not disabled else "#555555"
+            desc_color = theme.TEXT_OFF if disabled else theme.TEXT_FAINT
             ctk.CTkLabel(
                 row,
                 text=f"  {cat['desc']}",
-                font=ctk.CTkFont(size=10),
+                font=ctk.CTkFont(size=12),
                 text_color=desc_color,
                 anchor="w",
             ).pack(anchor="w", padx=6, pady=(0, 4))
@@ -762,24 +763,24 @@ class App(ctk.CTkFrame):
         ctk.CTkButton(
             btn_row, text="Rescan", width=80,
             command=self._start_size_scan,
-            fg_color="#2b4a6f",
+            fg_color=theme.CONTROL,
         ).pack(side="left", padx=(0, 4))
         ctk.CTkButton(
             btn_row, text="All", width=55,
             command=lambda: self._select_all(True),
-            fg_color="#333355",
+            fg_color=theme.CONTROL,
         ).pack(side="left", padx=(0, 4))
         ctk.CTkButton(
             btn_row, text="None", width=55,
             command=lambda: self._select_all(False),
-            fg_color="#333355",
+            fg_color=theme.CONTROL,
         ).pack(side="left")
 
         self._clean_btn = ctk.CTkButton(
             left, text="Clean Selected",
             height=38,
             font=ctk.CTkFont(size=13, weight="bold"),
-            fg_color="#2e7d32", hover_color="#1b5e20",
+            fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER,
             command=self._clean_selected,
         )
         self._clean_btn.pack(fill="x", padx=8, pady=(6, 0))
@@ -790,21 +791,21 @@ class App(ctk.CTkFrame):
 
         self._preview_btn = ctk.CTkButton(
             action_row, text="Preview (dry-run)",
-            fg_color="#394b6e", hover_color="#2a3955",
+            fg_color=theme.CONTROL, hover_color=theme.ACCENT_HOVER,
             command=self._preview_selected,
         )
         self._preview_btn.pack(side="left", fill="x", expand=True, padx=(0, 4))
 
         self._cancel_btn = ctk.CTkButton(
             action_row, text="Cancel",
-            fg_color="#8c3030", hover_color="#611f1f",
+            fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
             command=self._cancel_clean,
             state="disabled",
         )
         self._cancel_btn.pack(side="left", fill="x", expand=True)
 
         # == Left: RAM section ==
-        sep = ctk.CTkFrame(left, height=1, fg_color="#444444")
+        sep = ctk.CTkFrame(left, height=1, fg_color=theme.CONTROL)
         sep.pack(fill="x", padx=8, pady=(8, 6))
 
         ctk.CTkLabel(
@@ -814,7 +815,7 @@ class App(ctk.CTkFrame):
 
         self._ram_label = ctk.CTkLabel(
             left, text="RAM: measuring...",
-            font=ctk.CTkFont(size=11), text_color="#aaaaaa",
+            font=ctk.CTkFont(size=12), text_color=theme.TEXT_MUTED,
         )
         self._ram_label.pack(anchor="w", padx=12, pady=(2, 4))
 
@@ -824,7 +825,7 @@ class App(ctk.CTkFrame):
         self._ram_btn = ctk.CTkButton(
             ram_row, text="Trim Working Sets",
             width=145,
-            fg_color="#5c3a9e", hover_color="#3d2670",
+            fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
             command=self._start_ram_optimize,
         )
         self._ram_btn.pack(side="left", padx=(0, 4))
@@ -832,7 +833,7 @@ class App(ctk.CTkFrame):
         self._standby_btn = ctk.CTkButton(
             ram_row, text="Purge Standby RAM",
             width=155,
-            fg_color="#7b1fa2", hover_color="#4a148c",
+            fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
             command=self._start_standby_purge,
         )
         self._standby_btn.pack(side="left")
@@ -841,12 +842,12 @@ class App(ctk.CTkFrame):
 
         self._ram_freed_label = ctk.CTkLabel(
             left, text="",
-            font=ctk.CTkFont(size=11), text_color="#4caf50",
+            font=ctk.CTkFont(size=12), text_color=theme.GOOD,
         )
         self._ram_freed_label.pack(anchor="w", padx=12, pady=(2, 0))
 
         # == Left: Explorer restart ==
-        sep2 = ctk.CTkFrame(left, height=1, fg_color="#444444")
+        sep2 = ctk.CTkFrame(left, height=1, fg_color=theme.CONTROL)
         sep2.pack(fill="x", padx=8, pady=(6, 6))
 
         explorer_row = ctk.CTkFrame(left, fg_color="transparent")
@@ -856,7 +857,7 @@ class App(ctk.CTkFrame):
             explorer_row,
             text="Restart Explorer",
             width=145,
-            fg_color="#bf360c", hover_color="#8c2700",
+            fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
             command=self._restart_explorer,
         )
         self._explorer_btn.pack(side="left", padx=(0, 8))
@@ -864,8 +865,8 @@ class App(ctk.CTkFrame):
         ctk.CTkLabel(
             explorer_row,
             text="Frees leaked RAM + unlocks caches",
-            font=ctk.CTkFont(size=10),
-            text_color="#888888",
+            font=ctk.CTkFont(size=12),
+            text_color=theme.TEXT_FAINT,
         ).pack(side="left")
 
         # == Right: live log ==
@@ -876,25 +877,25 @@ class App(ctk.CTkFrame):
 
         self._log_box = ctk.CTkTextbox(
             right,
-            font=ctk.CTkFont(family="Consolas", size=11),
+            font=ctk.CTkFont(family="Consolas", size=12),
             wrap="word",
             state="disabled",
         )
         self._log_box.pack(fill="both", expand=True, padx=8, pady=(0, 6))
 
         # Status bar
-        status_bar = ctk.CTkFrame(right, height=30, fg_color="#111111", corner_radius=6)
+        status_bar = ctk.CTkFrame(right, height=30, fg_color=theme.INSET, corner_radius=6)
         status_bar.pack(fill="x", padx=8, pady=(0, 8))
         status_bar.pack_propagate(False)
 
         ctk.CTkLabel(
             status_bar, text="Session total freed:",
-            font=ctk.CTkFont(size=11), text_color="#888888",
+            font=ctk.CTkFont(size=12), text_color=theme.TEXT_FAINT,
         ).pack(side="left", padx=10)
 
         self._total_label = ctk.CTkLabel(
             status_bar, text="0 B",
-            font=ctk.CTkFont(size=11, weight="bold"), text_color="#4fc3f7",
+            font=ctk.CTkFont(size=12, weight="bold"), text_color=theme.INFO,
         )
         self._total_label.pack(side="left")
 
@@ -908,15 +909,15 @@ class App(ctk.CTkFrame):
             days = td.total_seconds() / 86400
 
             if days >= 14:
-                color = "#f44336"
+                color = theme.BAD
                 text += "  !!  RESTART RECOMMENDED"
             elif days >= 7:
-                color = "#ff9800"
+                color = theme.WARN
                 text += "  !  Consider restarting"
             elif days >= 3:
-                color = "#ffeb3b"
+                color = theme.WARN
             else:
-                color = "#4caf50"
+                color = theme.GOOD
 
             self._uptime_label.configure(text=text, text_color=color)
         except (tk.TclError, AttributeError):
@@ -960,9 +961,9 @@ class App(ctk.CTkFrame):
         for key, lbl in self._size_labels.items():
             cat = next(c for c in CATEGORIES if c["key"] == key)
             if cat["type"] in _NO_SIZE_TYPES:
-                lbl.configure(text="N/A", text_color="#555555")
+                lbl.configure(text="N/A", text_color=theme.TEXT_FAINT)
             else:
-                lbl.configure(text="...", text_color="#888888")
+                lbl.configure(text="...", text_color=theme.TEXT_FAINT)
         threading.Thread(target=self._scan_worker, daemon=True).start()
 
     def _scan_worker(self):
@@ -1005,18 +1006,18 @@ class App(ctk.CTkFrame):
     def _update_size_label(self, key: str, size):
         lbl = self._size_labels[key]
         if size is None:
-            lbl.configure(text="N/A", text_color="#555555")
+            lbl.configure(text="N/A", text_color=theme.TEXT_FAINT)
             return
         self._size_cache[key] = size
         text = format_size(size)
         if size == 0:
-            color = "#555555"
+            color = theme.TEXT_FAINT
         elif size >= 50 * 1024 * 1024:
-            color = "#ff9800"
+            color = theme.WARN
         elif size >= 10 * 1024 * 1024:
-            color = "#ffeb3b"
+            color = theme.WARN
         else:
-            color = "#aaaaaa"
+            color = theme.TEXT_MUTED
         lbl.configure(text=text, text_color=color)
 
     def _scan_done(self):
@@ -1371,7 +1372,7 @@ class App(ctk.CTkFrame):
             used = vm.used / (1024 ** 3)
             tot  = vm.total / (1024 ** 3)
             pct  = vm.percent
-            color = "#4caf50" if pct < 60 else "#ff9800" if pct < 85 else "#f44336"
+            color = theme.GOOD if pct < 60 else theme.WARN if pct < 85 else theme.BAD
             self._ram_label.configure(
                 text=f"RAM: {used:.1f} GB / {tot:.1f} GB  ({pct:.0f}% used)",
                 text_color=color,
@@ -1502,7 +1503,7 @@ class App(ctk.CTkFrame):
         elif success:
             self._ram_freed_label.configure(text="Standby list was already small")
         else:
-            self._ram_freed_label.configure(text="Purge failed (see log)", text_color="#f44336")
+            self._ram_freed_label.configure(text="Purge failed (see log)", text_color=theme.BAD)
 
     # ──────────────────────────────────────────
     # Explorer restart
@@ -1760,8 +1761,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # No flags -> GUI (preserves Launch.pyw flow).
     if not (args.scan or args.dry_run or args.permanent):
-        ctk.set_appearance_mode("dark")
-        ctk.set_default_color_theme("blue")
+        theme.apply_app_theme()
         root = ctk.CTk()
         root.withdraw()
         run_tool()

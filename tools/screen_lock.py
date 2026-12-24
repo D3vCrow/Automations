@@ -34,6 +34,7 @@ from tkinter import messagebox
 from typing import Optional
 
 import customtkinter as ctk
+from tools._common import ui_theme as theme
 
 try:
     import keyboard as _kb
@@ -42,7 +43,7 @@ except ImportError:
     HAS_KEYBOARD = False
 
 TOOL_NAME = "Screen Lock (Kid-Safe)"
-TOOL_DESCRIPTION = "Transparent overlay blocks keyboard input - stops kids from messing with your work"
+TOOL_DESCRIPTION = "Blocks the keyboard so kids can't touch your work."
 
 # ─────────────────────────────────────────────
 #  Config / crash-flag / panic-unlock helpers
@@ -598,7 +599,7 @@ class ScreenLockApp:
         ctk.CTkLabel(w, text="🔐  Screen Lock",
                      font=ctk.CTkFont(size=22, weight="bold")).pack(pady=(22, 2))
         ctk.CTkLabel(w, text="Keep kids from messing with your work",
-                     font=ctk.CTkFont(size=12), text_color="gray").pack(pady=(0, 16))
+                     font=ctk.CTkFont(size=12), text_color=theme.TEXT_FAINT).pack(pady=(0, 16))
 
         # Opacity card
         card = ctk.CTkFrame(w)
@@ -613,17 +614,17 @@ class ScreenLockApp:
         row2 = ctk.CTkFrame(card, fg_color="transparent")
         row2.pack(fill="x", padx=14, pady=(0, 12))
         ctk.CTkLabel(row2, text="Transparent",
-                     font=ctk.CTkFont(size=11), text_color="gray").pack(side="left")
+                     font=ctk.CTkFont(size=12), text_color=theme.TEXT_FAINT).pack(side="left")
         ctk.CTkSlider(row2, from_=0.05, to=0.90, variable=self.alpha_var,
                       command=self._on_alpha_change, width=200
                       ).pack(side="left", padx=10, expand=True, fill="x")
         ctk.CTkLabel(row2, text="Opaque",
-                     font=ctk.CTkFont(size=11), text_color="gray").pack(side="left")
+                     font=ctk.CTkFont(size=12), text_color=theme.TEXT_FAINT).pack(side="left")
 
         # Lock button
         ctk.CTkButton(w, text="🔒  Lock Screen Now",
                       font=ctk.CTkFont(size=15, weight="bold"),
-                      height=50, fg_color="#c62828", hover_color="#8e0000",
+                      height=50, fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER,
                       command=self.lock).pack(padx=20, pady=10, fill="x")
 
         # Unlock shortcut is documented HERE (unlocked control panel) only.
@@ -632,20 +633,20 @@ class ScreenLockApp:
         ctk.CTkLabel(
             w,
             text="Unlock:  Ctrl + Alt + U",
-            font=ctk.CTkFont(size=11),
-            text_color="gray",
+            font=ctk.CTkFont(size=12),
+            text_color=theme.TEXT_FAINT,
         ).pack(pady=(2, 0))
         panic_corner = self._config.get("panic_corner", "top-left")
         ctk.CTkLabel(
             w,
             text=f"Panic unlock:  triple-click {panic_corner} corner",
-            font=ctk.CTkFont(size=10),
-            text_color="gray",
+            font=ctk.CTkFont(size=12),
+            text_color=theme.TEXT_FAINT,
         ).pack(pady=(0, 6))
 
         if not HAS_KEYBOARD:
             ctk.CTkLabel(w, text="⚠  'keyboard' library not found\n    pip install keyboard",
-                         font=ctk.CTkFont(size=10), text_color="orange",
+                         font=ctk.CTkFont(size=12), text_color="orange",
                          justify="left").pack(pady=4, padx=20, anchor="w")
 
     def _on_alpha_change(self, val):
@@ -690,14 +691,14 @@ class ScreenLockApp:
         fallback_h = ov.winfo_screenheight()
         ox, oy, sw, sh = get_virtual_screen_rect(fallback=(fallback_w, fallback_h))
         ov.geometry(f"{sw}x{sh}+{ox}+{oy}")
-        ov.configure(bg="#000000")
+        ov.configure(bg=theme.INSET)
         ov.attributes("-alpha", self.alpha_var.get())
         ov.attributes("-topmost", True)
         ov.grab_set_global()
         ov.focus_force()
 
         # Full-screen canvas — all animations drawn here
-        canvas = tk.Canvas(ov, bg="#000000", bd=0, highlightthickness=0)
+        canvas = tk.Canvas(ov, bg=theme.INSET, bd=0, highlightthickness=0)
         canvas.place(x=0, y=0, width=sw, height=sh)
         canvas.bind("<Button-1>", self._on_click)
         canvas.bind("<Button-2>", self._on_click)
@@ -707,7 +708,7 @@ class ScreenLockApp:
         # triggers unlock even if the keyboard hook is dead. The widget is
         # a Frame (not a Canvas item) so its click handler fires even though
         # the canvas above is capturing Button-1 on the rest of the surface.
-        panic = tk.Frame(ov, bg="#000000", bd=0, highlightthickness=0,
+        panic = tk.Frame(ov, bg=theme.INSET, bd=0, highlightthickness=0,
                          cursor="arrow")
         self._panic_detector.reset()
         panic.bind("<Button-1>", self._on_panic_click)
@@ -1133,8 +1134,7 @@ def _maybe_prompt_crash_recovery() -> None:
 
 
 if __name__ == "__main__":
-    ctk.set_appearance_mode("Dark")
-    ctk.set_default_color_theme("blue")
+    theme.apply_app_theme()
     root = ctk.CTk()
     root.withdraw()
     run_tool()

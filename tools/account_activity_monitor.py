@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import List, Dict, Tuple, Optional, Set
 
+from tools._common import ui_theme as theme
 from tools._common.fast_procs import list_processes
 from tools._common.threadsafe import BoundedDeque
 from tools._common.ui_fast import fast_label
@@ -45,20 +46,20 @@ except ImportError:
 # ─────────────────────────────────────────────
 
 TOOL_NAME = "Account Activity Monitor"
-TOOL_DESCRIPTION = "Track account changes, logon activity, device events, and system modifications"
+TOOL_DESCRIPTION = "Shows logins, account changes, and camera and microphone use."
 
 _CNW = 0x08000000  # CREATE_NO_WINDOW
 
 # Colors
-C_GREEN  = "#00FF88"
-C_YELLOW = "#FFD700"
-C_RED    = "#FF4444"
-C_CYAN   = "#00BFFF"
-C_ORANGE = "#FFA500"
-C_GRAY   = "#888888"
-C_WHITE  = "#FFFFFF"
-CARD_BG  = "#1e1e1e"
-TREE_BG  = "#2b2b2b"
+C_GREEN  = theme.GOOD
+C_YELLOW = theme.WARN
+C_RED    = theme.BAD
+C_CYAN   = theme.INFO
+C_ORANGE = theme.WARN
+C_GRAY   = theme.TEXT_FAINT
+C_WHITE  = theme.TEXT
+CARD_BG  = theme.SURFACE
+TREE_BG  = theme.SURFACE
 
 # Severity colors
 SEV_COLORS = {
@@ -1288,19 +1289,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         self.after(2000, self._start_live_poll)
 
     def _apply_tree_style(self):
-        style = ttk.Style()
-        style.theme_use("clam")
-        style.configure("Treeview",
-            background=TREE_BG, foreground=C_WHITE, fieldbackground=TREE_BG,
-            font=("Segoe UI", 9), rowheight=22, borderwidth=0)
-        style.configure("Treeview.Heading",
-            background="#333333", foreground=C_WHITE,
-            font=("Segoe UI", 9, "bold"), borderwidth=1, relief="flat")
-        style.map("Treeview",
-            background=[('selected', '#1f538d')],
-            foreground=[('selected', C_WHITE)])
-        style.map("Treeview.Heading",
-            background=[('active', '#444444')])
+        theme.apply_dark_treeview_style(self)
 
     # ── Build UI ──
 
@@ -1309,11 +1298,11 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
         # Admin banner
         if not self.engine._admin:
-            banner = ctk.CTkFrame(self, fg_color="#442200", height=30)
+            banner = ctk.CTkFrame(self, fg_color=theme.WARN_TINT, height=30)
             banner.pack(fill="x", padx=6, pady=(6, 0))
             ctk.CTkLabel(banner,
                 text="⚠ Running without admin — Security log events (Account, Logon, Security Policy) are unavailable. Run as Administrator for full access.",
-                font=("Segoe UI", 10), text_color=C_ORANGE).pack(padx=10, pady=4)
+                font=("Segoe UI", 12), text_color=C_ORANGE).pack(padx=10, pady=4)
 
         # Notebook
         self.nb = ctk.CTkTabview(self)
@@ -1338,33 +1327,33 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         frame = ctk.CTkFrame(parent, fg_color="transparent")
         frame.pack(fill="x", padx=6, pady=(4, 2))
 
-        ctk.CTkLabel(frame, text="Filter:", font=("Segoe UI", 10),
+        ctk.CTkLabel(frame, text="Filter:", font=("Segoe UI", 12),
                      text_color=C_GRAY).pack(side="left", padx=(0, 6))
 
         buttons = {}
         for cat in ALL_CATEGORIES:
             icon = CATEGORY_ICONS.get(cat, "")
             btn = ctk.CTkButton(frame, text=f"{icon} {cat}", width=90, height=26,
-                fg_color="#1f538d", hover_color="#2b6194",
-                font=("Segoe UI", 9),
+                fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER,
+                font=("Segoe UI", 11),
                 command=lambda c=cat: self._toggle_category(c, buttons, on_change))
             btn.pack(side="left", padx=2)
             buttons[cat] = btn
 
         # Severity filter
-        ctk.CTkLabel(frame, text="  Severity:", font=("Segoe UI", 10),
+        ctk.CTkLabel(frame, text="  Severity:", font=("Segoe UI", 12),
                      text_color=C_GRAY).pack(side="left", padx=(10, 4))
 
         self._sev_buttons: Dict[str, ctk.CTkButton] = {}
         sev_configs = [
-            ("CRITICAL", C_RED, "#661111"),
-            ("WARNING", C_ORANGE, "#664400"),
-            ("INFO", C_GRAY, "#333333"),
+            ("CRITICAL", C_RED),
+            ("WARNING", C_ORANGE),
+            ("INFO", C_GRAY),
         ]
-        for sev, active_color, hover in sev_configs:
+        for sev, active_color in sev_configs:
             btn = ctk.CTkButton(frame, text=sev, width=70, height=26,
-                fg_color=active_color, hover_color=hover,
-                font=("Segoe UI", 9),
+                fg_color=active_color, hover_color=active_color,
+                text_color=theme.INK, font=("Segoe UI", 11),
                 command=lambda s=sev: self._toggle_severity(s, on_change))
             btn.pack(side="left", padx=2)
             self._sev_buttons[sev] = btn
@@ -1376,12 +1365,12 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         with self._filter_lock:
             if cat in self._active_categories:
                 self._active_categories.discard(cat)
-                buttons[cat].configure(fg_color="#2a2a2a", text=f"[OFF] {cat}",
-                                        text_color="#555555", border_width=1,
-                                        border_color="#444444")
+                buttons[cat].configure(fg_color=theme.SURFACE, text=f"[OFF] {cat}",
+                                        text_color=theme.TEXT_FAINT, border_width=1,
+                                        border_color=theme.BORDER)
             else:
                 self._active_categories.add(cat)
-                buttons[cat].configure(fg_color="#1f538d", text=f"{icon} {cat}",
+                buttons[cat].configure(fg_color=theme.ACCENT, text=f"{icon} {cat}",
                                         text_color=C_WHITE, border_width=0)
         on_change()
 
@@ -1390,13 +1379,13 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         with self._filter_lock:
             if sev in self._active_severities:
                 self._active_severities.discard(sev)
-                self._sev_buttons[sev].configure(fg_color="#2a2a2a", text=f"[OFF] {sev}",
-                                                  text_color="#555555", border_width=1,
-                                                  border_color="#444444")
+                self._sev_buttons[sev].configure(fg_color=theme.SURFACE, text=f"[OFF] {sev}",
+                                                  text_color=theme.TEXT_FAINT, border_width=1,
+                                                  border_color=theme.BORDER)
             else:
                 self._active_severities.add(sev)
                 self._sev_buttons[sev].configure(fg_color=colors[sev], text=sev,
-                                                  text_color=C_WHITE, border_width=0)
+                                                  text_color=theme.INK, border_width=0)
         on_change()
 
     def _snapshot_filters(self) -> Tuple[frozenset, frozenset]:
@@ -1425,9 +1414,9 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         ctk.CTkLabel(top, text="🔍 Spy & Intrusion Check",
                      font=("Segoe UI", 16, "bold")).pack(side="left")
         ctk.CTkButton(top, text="Run Scan", width=100, height=30,
-                      fg_color="#1f538d", hover_color="#2b6194",
+                      fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER,
                       command=self._run_spy_check).pack(side="right")
-        self._spy_status = ctk.CTkLabel(top, text="", font=("Segoe UI", 10),
+        self._spy_status = ctk.CTkLabel(top, text="", font=("Segoe UI", 12),
                                          text_color=C_GRAY)
         self._spy_status.pack(side="right", padx=10)
 
@@ -1444,7 +1433,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                  "  • Screen lock settings\n"
                  "  • Event log tampering\n"
                  "  • Suspicious scheduled tasks",
-            font=("Segoe UI", 11), text_color=C_GRAY,
+            font=("Segoe UI", 12), text_color=C_GRAY,
             justify="left").pack(pady=30, padx=20, anchor="w")
 
         self.after(500, self._run_spy_check)
@@ -1473,15 +1462,15 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
         # Overall status banner
         if crits > 0:
-            banner_color = "#441111"
+            banner_color = theme.BAD_TINT
             banner_text = f"⚠ {crits} CRITICAL issue{'s' if crits != 1 else ''} found!"
             text_color = C_RED
         elif warns > 0:
-            banner_color = "#332200"
+            banner_color = theme.WARN_TINT
             banner_text = f"⚠ {warns} warning{'s' if warns != 1 else ''} — review recommended"
             text_color = C_ORANGE
         else:
-            banner_color = "#112211"
+            banner_color = theme.GOOD_TINT
             banner_text = "✓ No spy indicators detected"
             text_color = C_GREEN
 
@@ -1526,12 +1515,12 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                 sev_color = SEV_COLORS.get(finding["severity"], C_WHITE)
                 icon = finding.get("icon", "•")
 
-                fast_label(rows, icon, 10).grid(row=2 * i, column=0, padx=(4, 8), pady=(6, 0))
-                fast_label(rows, finding["title"], 10, color=sev_color, bold=True
+                fast_label(rows, icon, 12).grid(row=2 * i, column=0, padx=(4, 8), pady=(6, 0))
+                fast_label(rows, finding["title"], 12, color=sev_color, bold=True
                            ).grid(row=2 * i, column=1, sticky="w", pady=(6, 0))
 
                 if finding.get("detail"):
-                    fast_label(rows, finding["detail"], 9, color="#999999", wraplength=700
+                    fast_label(rows, finding["detail"], 11, color=theme.TEXT_MUTED, wraplength=700
                                ).grid(row=2 * i + 1, column=1, sticky="w", padx=(10, 0))
 
             # Pad bottom
@@ -1540,20 +1529,20 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         # Add "Fix Log Sizes" button if any fixable log findings
         fixable_logs = [f for f in findings if f.get("fixable") == "log_size"]
         if fixable_logs:
-            fix_frame = ctk.CTkFrame(self._spy_results_frame, fg_color="#1a2a3a",
+            fix_frame = ctk.CTkFrame(self._spy_results_frame, fg_color=theme.INFO_TINT,
                                       corner_radius=8)
             fix_frame.pack(fill="x", pady=6)
             ctk.CTkLabel(fix_frame, text="🔧 Quick Fix Available",
-                         font=("Segoe UI", 11, "bold"),
+                         font=("Segoe UI", 12, "bold"),
                          text_color=C_CYAN).pack(anchor="w", padx=10, pady=(6, 2))
             log_names = [f["fix_target"] for f in fixable_logs]
             ctk.CTkLabel(fix_frame,
                 text=f"Increase {', '.join(log_names)} logs from 20 MB to 200 MB\n"
                      "This keeps ~6-12 months of history instead of ~3 days.",
-                font=("Segoe UI", 9), text_color=C_GRAY,
+                font=("Segoe UI", 11), text_color=C_GRAY,
                 justify="left").pack(anchor="w", padx=10, pady=(0, 4))
             ctk.CTkButton(fix_frame, text="Fix Log Sizes (requires admin)", width=220,
-                          height=30, fg_color="#226622", hover_color="#338833",
+                          height=30, fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
                           command=lambda logs=log_names: self._fix_log_sizes(logs)
                           ).pack(padx=10, pady=(0, 8))
 
@@ -1576,7 +1565,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         ctk.CTkButton(top, text="Refresh", width=70, height=26,
                       command=self._load_accounts).pack(side="right")
         ctk.CTkButton(top, text="Scan Account History", width=150, height=26,
-                      fg_color="#1f538d", hover_color="#2b6194",
+                      fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER,
                       command=self._scan_account_history).pack(side="right", padx=4)
 
         self._accounts_frame = ctk.CTkFrame(scroll, fg_color="transparent")
@@ -1614,7 +1603,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
             is_enabled = acc.get("enabled", False)
 
             if is_system and not is_enabled:
-                border_color = "#333333"
+                border_color = theme.BORDER
                 dim = True
             elif is_enabled:
                 border_color = C_GREEN
@@ -1636,13 +1625,13 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
             full_name = acc.get("full_name", "")
             if full_name and full_name != name_text:
                 name_text += f"  ({full_name})"
-            text_color = "#666666" if dim else C_WHITE
+            text_color = theme.TEXT_FAINT if dim else C_WHITE
             ctk.CTkLabel(hdr, text=name_text, font=("Segoe UI", 12, "bold"),
                          text_color=text_color).pack(side="left")
 
             status_text = "ACTIVE" if is_enabled else "DISABLED"
-            status_color = C_GREEN if is_enabled else "#666666"
-            ctk.CTkLabel(hdr, text=status_text, font=("Segoe UI", 10, "bold"),
+            status_color = C_GREEN if is_enabled else theme.TEXT_FAINT
+            ctk.CTkLabel(hdr, text=status_text, font=("Segoe UI", 12, "bold"),
                          text_color=status_color).pack(side="right")
 
             # Details grid
@@ -1666,11 +1655,11 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
             for i, (label, value) in enumerate(fields):
                 row_idx = i // 2
                 col_idx = (i % 2) * 2
-                lbl_color = "#555555" if dim else C_GRAY
-                val_color = "#555555" if dim else C_WHITE
-                fast_label(details, f"{label}:", 9, color=lbl_color, bg=CARD_BG, bold=True
+                lbl_color = theme.TEXT_FAINT if dim else C_GRAY
+                val_color = theme.TEXT_FAINT if dim else C_WHITE
+                fast_label(details, f"{label}:", 11, color=lbl_color, bg=CARD_BG, bold=True
                            ).grid(row=row_idx, column=col_idx, padx=(0, 10), pady=4, sticky="w")
-                fast_label(details, str(value)[:120], 9, color=val_color, bg=CARD_BG
+                fast_label(details, str(value)[:120], 11, color=val_color, bg=CARD_BG
                            ).grid(row=row_idx, column=col_idx + 1, padx=(0, 20), pady=4, sticky="w")
 
             for c in range(4):
@@ -1687,7 +1676,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
             ctk.CTkLabel(self._acct_hist_frame,
                 text="No account events found in Security log.\n"
                      "Run as Administrator and click 'Scan Account History' to search.",
-                font=("Segoe UI", 10), text_color=C_GRAY).pack(pady=10)
+                font=("Segoe UI", 12), text_color=C_GRAY).pack(pady=10)
             return
 
         header = ctk.CTkFrame(self._acct_hist_frame, fg_color="transparent")
@@ -1712,7 +1701,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         self._acct_hist_tree.column("details", width=500, stretch=True)
         self._acct_hist_tree.tag_configure("CRITICAL", foreground=C_RED)
         self._acct_hist_tree.tag_configure("WARNING", foreground=C_ORANGE)
-        self._acct_hist_tree.tag_configure("INFO", foreground="#cccccc")
+        self._acct_hist_tree.tag_configure("INFO", foreground=theme.TEXT)
 
         vsb = ttk.Scrollbar(tree_frame, orient="vertical",
                              command=self._acct_hist_tree.yview)
@@ -1738,13 +1727,13 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         top = ctk.CTkFrame(f, fg_color="transparent")
         top.pack(fill="x", padx=6, pady=(4, 0))
 
-        ctk.CTkLabel(top, text="Range:", font=("Segoe UI", 10),
+        ctk.CTkLabel(top, text="Range:", font=("Segoe UI", 12),
                      text_color=C_GRAY).pack(side="left")
         self._range_buttons: Dict[int, ctk.CTkButton] = {}
         for hours, label in [(24, "1d"), (168, "7d"), (720, "30d"), (0, "All")]:
             btn = ctk.CTkButton(top, text=label, width=45, height=26,
-                fg_color="#1f538d" if hours == 24 else "#444444",
-                hover_color="#2b6194", font=("Segoe UI", 9),
+                fg_color=theme.ACCENT if hours == 24 else theme.CONTROL,
+                hover_color=theme.ACCENT_HOVER, font=("Segoe UI", 11),
                 command=lambda h=hours: self._set_range(h))
             btn.pack(side="left", padx=2)
             self._range_buttons[hours] = btn
@@ -1753,18 +1742,18 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         self._hist_search.pack(side="left", padx=(12, 4))
         self._hist_search.bind("<KeyRelease>", lambda e: self._filter_historical())
 
-        self._hist_count = ctk.CTkLabel(top, text="0 events", font=("Segoe UI", 10),
+        self._hist_count = ctk.CTkLabel(top, text="0 events", font=("Segoe UI", 12),
                                          text_color=C_GRAY)
         self._hist_count.pack(side="left", padx=10)
 
-        self._hist_progress = ctk.CTkLabel(top, text="", font=("Segoe UI", 9),
+        self._hist_progress = ctk.CTkLabel(top, text="", font=("Segoe UI", 11),
                                             text_color=C_CYAN)
         self._hist_progress.pack(side="left", padx=4)
 
         ctk.CTkButton(top, text="Refresh", width=70, height=26,
                       command=self._load_historical).pack(side="right", padx=4)
         ctk.CTkButton(top, text="Export", width=60, height=26,
-                      fg_color="#444444", hover_color="#555555",
+                      fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
                       command=self._export_historical).pack(side="right", padx=2)
 
         # Category filters
@@ -1787,7 +1776,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
         self.hist_tree.tag_configure("CRITICAL", foreground=C_RED)
         self.hist_tree.tag_configure("WARNING", foreground=C_ORANGE)
-        self.hist_tree.tag_configure("INFO", foreground="#cccccc")
+        self.hist_tree.tag_configure("INFO", foreground=theme.TEXT)
 
         vsb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.hist_tree.yview)
         self.hist_tree.configure(yscrollcommand=vsb.set)
@@ -1799,7 +1788,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
     def _set_range(self, hours: int):
         self._hist_hours = hours
         for h, btn in self._range_buttons.items():
-            btn.configure(fg_color="#1f538d" if h == hours else "#444444")
+            btn.configure(fg_color=theme.ACCENT if h == hours else theme.CONTROL)
         self._load_historical()
 
     def _load_historical(self):
@@ -1883,7 +1872,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         popup = ctk.CTkToplevel(self)
         popup.title("Event Detail")
         popup.geometry("700x550")
-        popup.transient(self.parent)
+        theme.attach_popup(popup, self.parent)
 
         scroll = ctk.CTkScrollableFrame(popup)
         scroll.pack(fill="both", expand=True, padx=10, pady=10)
@@ -1903,17 +1892,17 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
         # Summary line
         if match.details:
-            summary = ctk.CTkFrame(scroll, fg_color="#1a2a1a" if match.severity == "INFO"
-                                   else "#2a1a1a", corner_radius=8)
+            summary = ctk.CTkFrame(scroll, fg_color=theme.GOOD_TINT if match.severity == "INFO"
+                                   else theme.BAD_TINT, corner_radius=8)
             summary.pack(fill="x", pady=(0, 8))
             ctk.CTkLabel(summary, text=match.details,
-                         font=("Segoe UI", 11), wraplength=600,
+                         font=("Segoe UI", 12), wraplength=600,
                          justify="left").pack(padx=10, pady=8)
 
         # Core info
         info = ctk.CTkFrame(scroll, fg_color=CARD_BG, corner_radius=8)
         info.pack(fill="x", pady=(0, 8))
-        ctk.CTkLabel(info, text="Event Info", font=("Segoe UI", 11, "bold"),
+        ctk.CTkLabel(info, text="Event Info", font=("Segoe UI", 12, "bold"),
                      text_color=C_CYAN).pack(anchor="w", padx=10, pady=(6, 2))
         core_fields = [
             ("Time", match.timestamp),
@@ -1927,9 +1916,9 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                 continue
             row = ctk.CTkFrame(info, fg_color="transparent")
             row.pack(fill="x", padx=10, pady=1)
-            ctk.CTkLabel(row, text=f"{label}:", font=("Segoe UI", 10, "bold"),
+            ctk.CTkLabel(row, text=f"{label}:", font=("Segoe UI", 12, "bold"),
                          text_color=C_GRAY, width=100, anchor="w").pack(side="left")
-            ctk.CTkLabel(row, text=value, font=("Segoe UI", 10),
+            ctk.CTkLabel(row, text=value, font=("Segoe UI", 12),
                          wraplength=500, justify="left").pack(side="left")
         # Pad bottom
         ctk.CTkLabel(info, text="", font=("Segoe UI", 2)).pack()
@@ -1939,7 +1928,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
             data_frame = ctk.CTkFrame(scroll, fg_color=CARD_BG, corner_radius=8)
             data_frame.pack(fill="x", pady=(0, 8))
             ctk.CTkLabel(data_frame, text="Event Data (Parsed)",
-                         font=("Segoe UI", 11, "bold"),
+                         font=("Segoe UI", 12, "bold"),
                          text_color=C_CYAN).pack(anchor="w", padx=10, pady=(6, 2))
 
             # Friendly labels for common field names
@@ -2000,9 +1989,9 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
                 row = ctk.CTkFrame(data_frame, fg_color="transparent")
                 row.pack(fill="x", padx=10, pady=1)
-                ctk.CTkLabel(row, text=f"{friendly}:", font=("Segoe UI", 10, "bold"),
+                ctk.CTkLabel(row, text=f"{friendly}:", font=("Segoe UI", 12, "bold"),
                              text_color=C_GRAY, width=130, anchor="w").pack(side="left")
-                ctk.CTkLabel(row, text=display_val, font=("Segoe UI", 10),
+                ctk.CTkLabel(row, text=display_val, font=("Segoe UI", 12),
                              wraplength=450, justify="left").pack(side="left", fill="x")
 
             ctk.CTkLabel(data_frame, text="", font=("Segoe UI", 2)).pack()
@@ -2015,8 +2004,8 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
             xml_header = ctk.CTkFrame(xml_frame, fg_color="transparent")
             xml_header.pack(fill="x", padx=10, pady=(6, 2))
             ctk.CTkLabel(xml_header, text="Raw XML",
-                         font=("Segoe UI", 10, "bold"),
-                         text_color="#555555").pack(side="left")
+                         font=("Segoe UI", 12, "bold"),
+                         text_color=theme.TEXT_FAINT).pack(side="left")
 
             xml_container = ctk.CTkFrame(xml_frame, fg_color="transparent")
             xml_visible = [False]
@@ -2033,7 +2022,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                     # Lazy-load XML content
                     if not xml_container.winfo_children():
                         xml_text = ctk.CTkTextbox(xml_container, height=150,
-                                                   font=("Consolas", 8), fg_color="#1a1a1a")
+                                                   font=("Consolas", 11), fg_color=theme.INSET)
                         xml_text.pack(fill="x")
                         try:
                             from xml.dom.minidom import parseString
@@ -2047,8 +2036,8 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
                         xml_text.configure(state="disabled")
 
             show_btn = ctk.CTkButton(xml_header, text="Show XML", width=80, height=24,
-                                      fg_color="#333333", hover_color="#444444",
-                                      font=("Segoe UI", 9), command=toggle_xml)
+                                      fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
+                                      font=("Segoe UI", 11), command=toggle_xml)
             show_btn.pack(side="right")
 
         # Close button
@@ -2065,24 +2054,24 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         top.pack(fill="x", padx=6, pady=(4, 0))
 
         self._live_status = ctk.CTkLabel(top, text="● MONITORING",
-            font=("Segoe UI", 11, "bold"), text_color=C_GREEN)
+            font=("Segoe UI", 12, "bold"), text_color=C_GREEN)
         self._live_status.pack(side="left")
 
         self._live_count_lbl = ctk.CTkLabel(top, text="0 events captured",
-            font=("Segoe UI", 10), text_color=C_GRAY)
+            font=("Segoe UI", 12), text_color=C_GRAY)
         self._live_count_lbl.pack(side="left", padx=15)
 
         self._pause_btn = ctk.CTkButton(top, text="Pause", width=70, height=26,
-            fg_color="#664400", hover_color="#885500",
+            fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
             command=self._toggle_live_pause)
         self._pause_btn.pack(side="right", padx=4)
 
         ctk.CTkButton(top, text="Clear", width=60, height=26,
-            fg_color="#444444", hover_color="#555555",
+            fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
             command=self._clear_live).pack(side="right", padx=2)
 
         ctk.CTkButton(top, text="Export", width=60, height=26,
-            fg_color="#444444", hover_color="#555555",
+            fg_color=theme.CONTROL, hover_color=theme.CONTROL_HOVER,
             command=self._export_live).pack(side="right", padx=2)
 
         self._live_search = ctk.CTkEntry(top, placeholder_text="Filter...", width=180)
@@ -2109,7 +2098,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
         self.live_tree.tag_configure("CRITICAL", foreground=C_RED)
         self.live_tree.tag_configure("WARNING", foreground=C_ORANGE)
-        self.live_tree.tag_configure("INFO", foreground="#cccccc")
+        self.live_tree.tag_configure("INFO", foreground=theme.TEXT)
 
         vsb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.live_tree.yview)
         self.live_tree.configure(yscrollcommand=vsb.set)
@@ -2121,10 +2110,10 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
     def _toggle_live_pause(self):
         self._live_paused = not self._live_paused
         if self._live_paused:
-            self._pause_btn.configure(text="Resume", fg_color="#226622")
+            self._pause_btn.configure(text="Resume", fg_color=theme.ACCENT)
             self._live_status.configure(text="⏸ PAUSED", text_color=C_YELLOW)
         else:
-            self._pause_btn.configure(text="Pause", fg_color="#664400")
+            self._pause_btn.configure(text="Pause", fg_color=theme.CONTROL)
             self._live_status.configure(text="● MONITORING", text_color=C_GREEN)
 
     def _clear_live(self):
@@ -2178,12 +2167,12 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         poll_card = ctk.CTkFrame(scroll, fg_color=CARD_BG, corner_radius=8)
         poll_card.pack(fill="x", pady=4)
         ctk.CTkLabel(poll_card, text="Live Monitor Settings",
-                     font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=10, pady=(6, 4))
+                     font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=10, pady=(6, 4))
 
         row = ctk.CTkFrame(poll_card, fg_color="transparent")
         row.pack(fill="x", padx=10, pady=(0, 8))
-        ctk.CTkLabel(row, text="Poll interval:", font=("Segoe UI", 10)).pack(side="left")
-        self._poll_lbl = ctk.CTkLabel(row, text="5s", font=("Segoe UI", 10, "bold"),
+        ctk.CTkLabel(row, text="Poll interval:", font=("Segoe UI", 12)).pack(side="left")
+        self._poll_lbl = ctk.CTkLabel(row, text="5s", font=("Segoe UI", 12, "bold"),
                                        text_color=C_CYAN)
         self._poll_lbl.pack(side="right", padx=10)
         poll_slider = ctk.CTkSlider(row, from_=3, to=15, number_of_steps=12,
@@ -2197,23 +2186,23 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         admin_card = ctk.CTkFrame(scroll, fg_color=CARD_BG, corner_radius=8)
         admin_card.pack(fill="x", pady=4)
         ctk.CTkLabel(admin_card, text="Admin Status",
-                     font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=10, pady=(6, 4))
+                     font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=10, pady=(6, 4))
         status = "✓ Running as Administrator" if self.engine._admin else "⚠ Not Administrator"
         color = C_GREEN if self.engine._admin else C_ORANGE
-        ctk.CTkLabel(admin_card, text=status, font=("Segoe UI", 10),
+        ctk.CTkLabel(admin_card, text=status, font=("Segoe UI", 12),
                      text_color=color).pack(anchor="w", padx=10, pady=(0, 4))
         if not self.engine._admin:
             ctk.CTkLabel(admin_card,
                 text="Security log events (Account, Logon, Security Policy) require admin.\n"
                      "Device, System, and Software events work without admin.",
-                font=("Segoe UI", 9), text_color=C_GRAY,
+                font=("Segoe UI", 11), text_color=C_GRAY,
                 justify="left").pack(anchor="w", padx=10, pady=(0, 8))
 
         # Event reference
         ref_card = ctk.CTkFrame(scroll, fg_color=CARD_BG, corner_radius=8)
         ref_card.pack(fill="x", pady=4)
         ctk.CTkLabel(ref_card, text="Monitored Events",
-                     font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=10, pady=(6, 4))
+                     font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=10, pady=(6, 4))
 
         for cat in ALL_CATEGORIES:
             icon = CATEGORY_ICONS.get(cat, "")
@@ -2221,10 +2210,10 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
             events_str = ", ".join(f"{e.event_id} ({e.title})" for e in cat_events)
             row = ctk.CTkFrame(ref_card, fg_color="transparent")
             row.pack(fill="x", padx=10, pady=1)
-            ctk.CTkLabel(row, text=f"{icon} {cat}:", font=("Segoe UI", 9, "bold"),
-                         text_color=C_CYAN, width=90, anchor="w").pack(side="left")
-            ctk.CTkLabel(row, text=events_str, font=("Segoe UI", 8),
-                         text_color=C_GRAY, wraplength=800,
+            ctk.CTkLabel(row, text=f"{icon} {cat}:", font=("Segoe UI", 11, "bold"),
+                         text_color=C_CYAN, width=90, anchor="w").pack(side="left", anchor="n")
+            ctk.CTkLabel(row, text=events_str, font=("Segoe UI", 11),
+                         text_color=C_GRAY, wraplength=800, anchor="w",
                          justify="left").pack(side="left", fill="x", expand=True)
 
         ctk.CTkLabel(ref_card, text="", font=("Segoe UI", 1)).pack(pady=2)
@@ -2381,8 +2370,7 @@ def run_tool():
 
 
 if __name__ == "__main__":
-    ctk.set_appearance_mode("dark")
-    ctk.set_default_color_theme("blue")
+    theme.apply_app_theme()
     root = ctk.CTk()
     app = App(root)
     root.protocol("WM_DELETE_WINDOW", app.force_stop)
