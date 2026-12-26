@@ -25,6 +25,7 @@ import subprocess
 import concurrent.futures
 from dataclasses import dataclass, asdict
 from datetime import datetime
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
 
 from tools._common.config import get_bool, get_config
@@ -40,6 +41,7 @@ from tools._common.verdict import (
     enforce_confidence_floor,
 )
 from tools._common import ui_theme
+from tools._common.network_patterns import NetworkPatternAnalyzer
 from tools._common.tree_sync import sync_rows
 from tools._common.tk_vars import read_int
 
@@ -77,7 +79,7 @@ except ImportError:
     AnomalyFlags = None
 
 TOOL_NAME = "Network Stability Monitor Pro"
-TOOL_DESCRIPTION = "Checks your internet every few seconds and records every drop."
+TOOL_DESCRIPTION = "Records every internet drop, and shows the patterns: which hours, which kind."
 
 log = get_logger("network_stability_monitor")
 
@@ -1677,14 +1679,16 @@ class App(AppBase):
         self._build_verdict_banner()
 
         # Fill a table the moment its tab opens instead of at the next timer tick.
-        nb = self.nb = ctk.CTkTabview(self, command=self._refresh_open_table)
+        nb = self.nb = ctk.CTkTabview(self, command=self._on_tab)
         nb.pack(fill="both", expand=True, padx=10, pady=(0, 10))
 
         self.tab_overview = nb.add("Overview")
         self.tab_incidents = nb.add("Incidents (combined)")
         self.tab_events = nb.add("Events (config/meta)")
         self.tab_diagnostics = nb.add("Diagnostics")
+        self.tab_patterns = nb.add("Patterns")
         self.tab_wifi = nb.add("Wi-Fi Analyzer")
+        self.patterns: Optional[NetworkPatternAnalyzer] = None  # built when its tab opens first
 
         self._build_overview()
         self._build_incidents()
@@ -2793,6 +2797,15 @@ class App(AppBase):
             interval = max(1500, base_ms)
 
         self.after(interval, self.tick)
+
+    def _on_tab(self) -> None:
+        """Fill the tab that was just opened."""
+        self._refresh_open_table()
+        if self.nb.get() == "Patterns":
+            if self.patterns is None:
+                self.patterns = NetworkPatternAnalyzer(self.tab_patterns, Path(self.engine._db_path))
+            else:
+                self.patterns.refresh()
 
     def _refresh_open_table(self):
         """Refresh the incidents or events table, whichever is on screen."""
