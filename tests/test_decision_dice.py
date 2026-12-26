@@ -297,11 +297,12 @@ def test_rolling_in_both_modes_writes_one_entry_per_decision(app, monkeypatch):
 
 def test_the_glow_rests_when_nobody_uses_the_window(app, monkeypatch):
     monkeypatch.setattr(app, "focus_displayof", lambda: app)
+    monkeypatch.setattr(dd, "GLOW_REST_S", 0.3)  # the window also wakes it by itself, just after it opens
     app._wake_glow()
-    app.update()
     assert app._glow_running
-    app._glow_until = 0.0
-    until(app, lambda: not app._glow_running, 2)
+    until(app, lambda: not app._glow_running)
+    monkeypatch.setattr(dd, "GLOW_REST_S", 60.0)
     app._wake_glow()
+    assert app._glow_running
     monkeypatch.setattr(app, "focus_displayof", lambda: None)  # another program is in front
-    until(app, lambda: not app._glow_running, 2)
+    until(app, lambda: not app._glow_running)
