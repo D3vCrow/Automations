@@ -8,7 +8,8 @@ FOLDER SIZE ANALYZER PRO
 - Export results to CSV/JSON
 - Real-time scanning with progress updates
 - Smart filtering and search capabilities
-- Interactive folder navigation
+- Interactive folder navigation; folders below the last scan open at once
+- Shows what grew or shrank since an earlier scan
 
 Dependencies:
   pip install psutil
@@ -20,7 +21,7 @@ import time
 import json
 import threading
 from datetime import datetime, timedelta
-from typing import Dict, List, Tuple, Optional
+from typing import Dict, List, Optional
 from pathlib import Path
 
 import tkinter as tk
@@ -30,15 +31,21 @@ import psutil
 
 from tools._common import ui_theme as theme
 from tools._common.exceptions import narrow_excepts
-from tools._common.fast_walk import walk_files
+from tools._common.folder_history import (
+    SMALLEST, Folder, FolderHistory, ScanStopped, Snapshot, Stats, measure_tree, pick,
+)
 from tools._common.logging import get_logger
+from tools._common.paths import data_dir
 from tools._common.threadsafe import BoundedDeque, safe_after
 
 TOOL_NAME = "Folder Size Analyzer Pro"
-TOOL_DESCRIPTION = "Shows which folders take the most space on a drive."
+TOOL_DESCRIPTION = "Shows which folders take the most space, and what grew."
 log = get_logger(__name__)
 
 WINDOW_WIDTH, WINDOW_HEIGHT = 1200, 800
+HISTORY_PATH = data_dir() / "folder_history.db"
+KEPT_LEVELS = 6  # folders this deep below a scan stay in memory and open at once
+LOOSE_NAME = "(files directly in this folder)"
 
 # =============================
 # Utilities
@@ -68,51 +75,11 @@ def format_date(timestamp: float) -> str:
         return "Unknown"
     return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M")
 
-class ScanStopped(Exception):
-    """The user pressed Stop."""
-
-def get_folder_size(
-    folder_path: str,
-    progress_callback=None,
-    stop: Optional[threading.Event] = None,
-) -> Tuple[int, int, float, float, float]:
-    """
-    Calculate folder size and statistics (see ``_common.fast_walk``).
-
-    Args:
-        folder_path: The folder to measure, with everything below it.
-        progress_callback: Called with the file count after every 100 files.
-        stop: Ends the count early when set.
-
-    Returns:
-        (total_size, file_count, created_time, modified_time, accessed_time)
-
-    Raises:
-        ScanStopped: *stop* was set.
-    """
-    total_size = 0
-    file_count = 0
-    created_time = float('inf')
-    modified_time = 0
-    accessed_time = 0
-
-    for _entry, st in walk_files(folder_path):
-        if stop is not None and stop.is_set():
-            raise ScanStopped
-        total_size += st.st_size
-        file_count += 1
-
-        created_time = min(created_time, st.st_ctime)
-        modified_time = max(modified_time, st.st_mtime)
-        accessed_time = max(accessed_time, st.st_atime)
-
-        if progress_callback and file_count % 100 == 0:
-            progress_callback(file_count)
-
-    if created_time == float('inf'):
-        created_time = 0
-
-    return total_size, file_count, created_time, modified_time, accessed_time
+def format_change(change: Optional[int]) -> str:
+    """Return for example "+1.2 GB", or "" when nothing worth telling changed."""
+    if change is None or abs(change) < SMALLEST:
+        return ""
+    return f"{'+' if change > 0 else '-'}{format_size(abs(change))}"
 
 @narrow_excepts(
     OSError,
@@ -147,11 +114,13 @@ class FolderInfo:
         self.modified_time = 0
         self.accessed_time = 0
         self.size_percentage = 0.0
+        self.change: Optional[int] = None  # bytes since the scan it is compared with
 
-    def set_stats(self, stats: Tuple[int, int, float, float, float]) -> None:
-        """Take over the result of :func:`get_folder_size`."""
-        (self.size, self.file_count, self.created_time,
-         self.modified_time, self.accessed_time) = stats
+    def set_stats(self, stats: Stats) -> None:
+        """Take over what a scan counted."""
+        self.size, self.file_count = stats.size, stats.files
+        self.created_time = stats.created if stats.files else 0
+        self.modified_time, self.accessed_time = stats.modified, stats.accessed
 
     def __lt__(self, other):
         # For sorting, this will be overridden by sort key
@@ -178,6 +147,12 @@ class FolderSizeAnalyzerApp(ctk.CTkFrame):
         self.is_scanning = False
         self.scan_thread = None
         self._stop_scan = threading.Event()
+        self.history = FolderHistory(HISTORY_PATH)
+        self._measured: Dict[str, Folder] = {}  # the last scan, KEPT_LEVELS deep
+        self._measured_root = ""
+        self._taken = 0.0
+        self._is_complete = True
+        self._snapshots: Dict[str, Snapshot] = {}  # what the menu says -> the scan
         
         # UI Setup
         self._build_ui()
@@ -213,7 +188,8 @@ class FolderSizeAnalyzerApp(ctk.CTkFrame):
         ctk.CTkLabel(toolbar, text="Sort by:").pack(side="left", padx=(20, 5))
         self.sort_var = tk.StringVar(value="Size (Desc)")
         sort_menu = ctk.CTkOptionMenu(toolbar, variable=self.sort_var, 
-                                    values=["Size (Desc)", "Size (Asc)", "Name (Asc)", "Name (Desc)", 
+                                    values=["Size (Desc)", "Size (Asc)", "Change (Desc)", "Change (Asc)",
+                                           "Name (Asc)", "Name (Desc)", 
                                            "Modified (Desc)", "Modified (Asc)", "Created (Desc)", "Created (Asc)"],
                                     command=self._on_sort_change)
         sort_menu.pack(side="left", padx=5)
@@ -238,6 +214,13 @@ class FolderSizeAnalyzerApp(ctk.CTkFrame):
         
         self.drive_label = ctk.CTkLabel(self.drive_frame, text="", font=ctk.CTkFont(size=12))
         self.drive_label.pack(side="left", padx=10)
+
+        # What changed: "1.2 GB more, 300 MB less since [an earlier scan]"
+        self.compare_menu = ctk.CTkOptionMenu(self.drive_frame, values=[""], width=170, height=26,
+                                              fg_color=theme.CONTROL, button_color=theme.CONTROL,
+                                              button_hover_color=theme.CONTROL_HOVER, command=self._compare_with)
+        self.compare_label = ctk.CTkLabel(self.drive_frame, text="", font=ctk.CTkFont(size=12))
+        self.compare_label.pack(side="right", padx=(10, 0))
         
         # Main content - Treeview
         tree_frame = ctk.CTkFrame(self)
@@ -247,24 +230,26 @@ class FolderSizeAnalyzerApp(ctk.CTkFrame):
         theme.apply_dark_treeview_style(self)
         
         # Create treeview with columns
-        columns = ("name", "size", "files", "size_percentage", "created", "modified", "accessed")
+        columns = ("name", "size", "change", "files", "size_percentage", "created", "modified", "accessed")
         self.tree = ttk.Treeview(tree_frame, columns=columns, show="headings", height=5)
         
         # Configure columns
         self.tree.heading("name", text="Folder", anchor="w")
         self.tree.heading("size", text="Size", anchor="e")
+        self.tree.heading("change", text="Change", anchor="e")
         self.tree.heading("files", text="Files", anchor="e")
         self.tree.heading("size_percentage", text="% of total", anchor="e")
         self.tree.heading("created", text="Oldest file")
         self.tree.heading("modified", text="Last change")
         self.tree.heading("accessed", text="Last opened")
-        for column, name in (("name", "Name"), ("size", "Size"), ("size_percentage", "Size"),
+        for column, name in (("name", "Name"), ("size", "Size"), ("size_percentage", "Size"), ("change", "Change"),
                              ("created", "Created"), ("modified", "Modified")):
             self.tree.heading(column, command=lambda n=name: self._sort_by_title(n))
         
         # Configure column widths; numbers line up on the right
         self.tree.column("name", width=300, stretch=True)
         self.tree.column("size", width=120, stretch=False, anchor="e")
+        self.tree.column("change", width=110, stretch=False, anchor="e")
         self.tree.column("files", width=90, stretch=False, anchor="e")
         self.tree.column("size_percentage", width=100, stretch=False, anchor="e")
         self.tree.column("created", width=150, stretch=False, anchor="center")
@@ -313,8 +298,16 @@ class FolderSizeAnalyzerApp(ctk.CTkFrame):
             self._open_folder(parent)
 
     def _open_folder(self, directory: str) -> None:
-        """Scan another folder; a scan that still runs ends first."""
+        """Show another folder: from the last scan when it knows it, else with a new scan.
+
+        A scan that still runs ends first.
+        """
         self.directory_var.set(directory)
+        if not self.is_scanning and self._is_measured(os.path.abspath(directory)):
+            self.current_directory = os.path.abspath(directory)
+            self._update_drive_info()
+            self._show_measured()
+            return
         self._stop_scan.set()
         self._start_scan()
             
@@ -329,6 +322,8 @@ class FolderSizeAnalyzerApp(ctk.CTkFrame):
         # Parse sort option
         if "Size" in sort_text:
             self.sort_column = "size"
+        elif "Change" in sort_text:
+            self.sort_column = "change"
         elif "Name" in sort_text:
             self.sort_column = "name"
         elif "Modified" in sort_text:
@@ -384,80 +379,119 @@ class FolderSizeAnalyzerApp(ctk.CTkFrame):
         self.scan_thread.start()
         
     def _scan_directory(self):
-        """Scan directory in background thread"""
+        """Measure the current folder in a background thread, and remember the result."""
+        root = self.current_directory
         try:
-            # Every folder counts, also ".cache" and the like: they can be huge.
-            folder_paths = []
-            loose = FolderInfo(self.current_directory)
-            loose.name = "(files directly in this folder)"
-            stats = [0, 0, float("inf"), 0.0, 0.0]
-            for entry in os.scandir(self.current_directory):
-                if entry.is_dir(follow_symlinks=False):
-                    folder_paths.append(entry.path)
-                elif entry.is_file(follow_symlinks=False):
-                    st = entry.stat(follow_symlinks=False)
-                    stats = [stats[0] + st.st_size, stats[1] + 1, min(stats[2], st.st_ctime),
-                             max(stats[3], st.st_mtime), max(stats[4], st.st_atime)]
-                
-            # Calculate total size for percentage calculations
-            folder_data = []
-            if stats[1]:
-                loose.set_stats(tuple(stats))
-                folder_data.append(loose)
-            total_size = loose.size
-            
-            for i, folder_path in enumerate(folder_paths):
-                try:
-                    folder_info = FolderInfo(folder_path)
-                    folder_info.set_stats(get_folder_size(folder_path, stop=self._stop_scan))
-                    folder_data.append(folder_info)
-                    total_size += folder_info.size
-                    
-                    # Update progress on the main thread
-                    progress = (i + 1) / len(folder_paths)
-                    label_text = f"Scanning... {i+1}/{len(folder_paths)} folders"
-                    safe_after(self, 0, lambda p=progress: self.progress_bar.set(p))
-                    safe_after(self, 0, lambda t=label_text: self.progress_label.configure(text=t))
-                    
-                except ScanStopped:
-                    break
-                except (OSError, PermissionError):
-                    continue
-                    
-            # Calculate percentages
-            for folder in folder_data:
-                if total_size > 0:
-                    folder.size_percentage = (folder.size / total_size) * 100
-                    
-            safe_after(self, 0, lambda data=folder_data: self._after_scan(data))
+            tops = sum(entry.is_dir(follow_symlinks=False) for entry in os.scandir(root))
+            started = 0
+
+            def on_top_folder(_path: str) -> None:
+                nonlocal started
+                started += 1
+                share, words = started / max(1, tops), f"Scanning... {started}/{tops} folders"
+                safe_after(self, 0, lambda: self.progress_bar.set(share))
+                safe_after(self, 0, lambda: self.progress_label.configure(text=words))
+
+            try:
+                measured, is_complete = measure_tree(root, self._stop_scan, on_top_folder), True
+            except ScanStopped as stopped:
+                measured, is_complete = stopped.args[0], False
+            taken = time.time()
+            if is_complete:
+                self.history.add(root, measured, taken)
+            depth = root.rstrip(os.sep).count(os.sep) + KEPT_LEVELS
+            kept = {path: folder for path, folder in measured.items() if path.rstrip(os.sep).count(os.sep) <= depth}
+            safe_after(self, 0, lambda: self._after_scan(kept, taken, is_complete))
 
         except (OSError, PermissionError, TypeError) as e:
-            safe_after(self, 0, lambda: self._after_scan([]))
+            safe_after(self, 0, lambda: self._after_scan({}, time.time(), True))
             safe_after(self, 0, lambda err=e: messagebox.showerror("Scan Error", f"Error scanning directory:\n{str(err)}"))
-            
-    def _after_scan(self, folders: List[FolderInfo]):
-        """Called after scan completes (always on the Tk main thread via self.after)."""
-        # Rebuild deque from the sorted result so _refresh_tree always reads a
-        # consistent snapshot even if a trace callback fires mid-iteration.
-        self.folders.clear()
+
+    def _after_scan(self, measured: Dict[str, Folder], taken: float, is_complete: bool) -> None:
+        """Called after a scan ends (always on the Tk main thread via self.after)."""
         self.is_scanning = False
-        stopped = self._stop_scan.is_set()
         self.scan_btn.configure(text="Scan", fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER)
-        if not stopped:
+        if is_complete:
             self.progress_bar.set(1.0)
-        self.progress_label.configure(text="Stopped" if stopped else "Scan complete")
+        self.progress_label.configure(text="Scan complete" if is_complete else "Stopped")
+        self._measured, self._measured_root, self._taken, self._is_complete = \
+            measured, self.current_directory, taken, is_complete
+        self._show_measured()
 
-        # Sort locally, then populate deque
-        sorted_folders = self._sorted_copy(folders)
-        self.folders.extend(sorted_folders)
+    def _is_measured(self, directory: str) -> bool:
+        """Return True when the last scan knows everything directly in *directory*."""
+        below = directory.rstrip(os.sep).count(os.sep) - self._measured_root.rstrip(os.sep).count(os.sep)
+        return directory in self._measured and below < KEPT_LEVELS
 
+    def _show_measured(self) -> None:
+        """Show the current folder with the numbers of the last scan."""
+        directory = self.current_directory
+        rows: List[FolderInfo] = []
+        folder = self._measured.get(directory)
+        if folder is not None:
+            if folder.loose.files:
+                loose = FolderInfo(directory)
+                loose.name = LOOSE_NAME
+                loose.set_stats(folder.loose)
+                rows.append(loose)
+            for path, inside in self._measured.items():
+                if path != directory and os.path.dirname(path) == directory:
+                    row = FolderInfo(path)
+                    row.set_stats(inside.total)
+                    rows.append(row)
+        total_size = sum(row.size for row in rows)
+        for row in rows:
+            row.size_percentage = 100 * row.size / total_size if total_size else 0.0
+        self.folders.clear()
+        self.folders.extend(rows)
+
+        found = f"{len(rows)} rows, {sum(row.file_count for row in rows):,} files, {format_size(total_size)} in total"
+        if directory != self._measured_root:
+            found += f". Measured at {datetime.fromtimestamp(self._taken):%H:%M}; press Scan to measure again"
+        elif not self._is_complete:
+            found = f"Stopped early, so the list is not complete: {found}"
+        self.status_label.configure(text=found)
+        self._offer_comparisons()
+
+    # ---------- What changed ----------
+
+    def _offer_comparisons(self) -> None:
+        """Fill the menu with the earlier scans of this folder, and use the best one."""
+        self._snapshots = {}
+        found = self.history.snapshots(self.current_directory, before=self._taken)
+        for snapshot in found:
+            self._snapshots.setdefault(snapshot.words(), snapshot)
+        best = pick(found, self._taken)
+        if best is None:
+            self.compare_menu.pack_forget()
+            self.compare_label.configure(text="No earlier scan of this folder. The next one shows what changed.")
+            self._sort_folders()
+            self._refresh_tree()
+            return
+        self.compare_menu.configure(values=list(self._snapshots))
+        self.compare_menu.set(best.words())
+        self.compare_menu.pack(side="right", padx=(5, 10), pady=4, before=self.compare_label)
+        self._compare_with(best.words())
+
+    def _compare_with(self, words: str) -> None:
+        """Show how every row changed since the scan with this name."""
+        before = self.history.sizes(self._snapshots[words].id, self.current_directory)
+        rows = self.folders.snapshot()
+        grew = shrank = 0
+        for row in rows:
+            row.change = row.size - before.pop("" if row.name == LOOSE_NAME else os.path.normcase(row.name), 0)
+            if abs(row.change) >= SMALLEST:
+                grew += max(0, row.change)
+                shrank -= min(0, row.change)
+        before.pop("", None)
+        gone = sorted(before.items(), key=lambda item: -item[1])  # what is left has no row any more
+        shrank += sum(size for _name, size in gone)
+        text = ", ".join(f"{format_size(size)} {word}" for size, word in ((grew, "more"), (shrank, "less")) if size)
+        if gone:
+            text += f" (gone: {', '.join(name for name, _size in gone[:3])}{' ...' if len(gone) > 3 else ''})"
+        self.compare_label.configure(text=f"{text} since" if grew or shrank else "Nothing changed since")
+        self._sort_folders()
         self._refresh_tree()
-
-        total_size = sum(f.size for f in folders)
-        total_files = sum(f.file_count for f in folders)
-        found = f"{len(folders)} rows, {total_files:,} files, {format_size(total_size)} in total"
-        self.status_label.configure(
-            text=f"Stopped early, so the list is not complete: {found}" if stopped else found)
 
     def _sorted_copy(self, folders: List[FolderInfo]) -> List[FolderInfo]:
         """Return *folders* sorted by the current column/direction.
@@ -471,6 +505,8 @@ class FolderSizeAnalyzerApp(ctk.CTkFrame):
         reverse = self.sort_reverse
         if self.sort_column == "size":
             return sorted(folders, key=lambda f: f.size, reverse=reverse)
+        if self.sort_column == "change":
+            return sorted(folders, key=lambda f: f.change or 0, reverse=reverse)
         if self.sort_column == "name":
             return sorted(folders, key=lambda f: f.name.lower(), reverse=reverse)
         if self.sort_column == "modified_time":
@@ -521,6 +557,7 @@ class FolderSizeAnalyzerApp(ctk.CTkFrame):
             item = self.tree.insert("", "end", values=(
                 folder.name,
                 size_str,
+                format_change(folder.change),
                 folder.file_count,
                 percentage_str,
                 created_str,
@@ -602,7 +639,7 @@ class FolderSizeAnalyzerApp(ctk.CTkFrame):
         with open(file_path, 'w', newline='', encoding='utf-8') as csvfile:
             writer = csv.writer(csvfile)
             writer.writerow(['Folder Name', 'Size (Bytes)', 'Size (Formatted)', 'File Count',
-                             'Size Percentage', 'Created', 'Modified', 'Accessed', 'Full Path'])
+                             'Size Percentage', 'Created', 'Modified', 'Accessed', 'Full Path', 'Change (Bytes)'])
             for folder in snap:
                 writer.writerow([
                     folder.name,
@@ -613,7 +650,8 @@ class FolderSizeAnalyzerApp(ctk.CTkFrame):
                     format_date(folder.created_time),
                     format_date(folder.modified_time),
                     format_date(folder.accessed_time),
-                    folder.path
+                    folder.path,
+                    "" if folder.change is None else folder.change
                 ])
 
     def _export_json(self, file_path: str):
@@ -634,6 +672,7 @@ class FolderSizeAnalyzerApp(ctk.CTkFrame):
                 'path': folder.path,
                 'size_bytes': folder.size,
                 'size_formatted': format_size(folder.size),
+                'change_bytes': folder.change,
                 'file_count': folder.file_count,
                 'size_percentage': folder.size_percentage,
                 'created_time': folder.created_time,

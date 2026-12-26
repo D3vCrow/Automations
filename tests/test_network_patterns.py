@@ -1,4 +1,4 @@
-"""Tests for tools/network_pattern_analyzer.py (Plan B / B4).
+"""Tests for tools/_common/network_patterns.py, the monitor's "Patterns" tab (Plan B / B4).
 
 Covers pure-logic methods on NetworkPatternAnalyzer without instantiating
 its Tk root. Bypass __init__ via __new__ and drive the analyzers directly
@@ -16,7 +16,9 @@ Covered:
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -24,9 +26,9 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from tools import network_pattern_analyzer as npa_module  # noqa: E402
+from tools._common import network_patterns as npa_module  # noqa: E402
 from tools._common.nsm_history import load_exports  # noqa: E402
-from tools.network_pattern_analyzer import NetworkPatternAnalyzer  # noqa: E402
+from tools._common.network_patterns import NetworkPatternAnalyzer  # noqa: E402
 
 
 # ── Fixtures ─────────────────────────────────────────────────────────
@@ -245,15 +247,82 @@ def test_round_step(rough, step):
     assert npa_module._round_step(rough) == step
 
 
-def test_folder_follows_the_monitors_setting(tmp_path, monkeypatch):
-    state = tmp_path / "state.json"
-    monkeypatch.setattr(npa_module, "MONITOR_STATE", state)
-    monkeypatch.setattr(npa_module, "get_config", lambda _name, default: default)
-    assert npa_module.export_folder() == Path("exports")
-    state.write_text(json.dumps({"settings": {"export_folder": "D:/net"}}))
-    assert npa_module.export_folder() == Path("D:/net")
-    state.write_text(json.dumps(["damaged"]))
-    assert npa_module.export_folder() == Path("exports")
+def database(path: Path, *incidents: dict) -> Path:
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE incidents (id INTEGER PRIMARY KEY, start_time TEXT, end_time TEXT, category TEXT, x TEXT)")
+        db.executemany("INSERT INTO incidents (start_time, end_time, category) VALUES (:start_time, :end_time, :category)",
+                       incidents)
+    return path
+
+
+def test_the_database_is_read_and_never_changed(tmp_path):
+    rows = [_inc("2026-04-17 09:00:00", "2026-04-17 09:01:00", "DNS"), _inc("2026-04-18 10:00:00", "", "ISP")]
+    path = database(tmp_path / "a folder with # and %20.db", *rows)
+    before = path.read_bytes()
+    assert npa_module.read_incidents(path) == rows
+    assert path.read_bytes() == before
+    with pytest.raises(sqlite3.Error):
+        npa_module.read_incidents(tmp_path / "missing.db")
+    assert not (tmp_path / "missing.db").exists()
+
+
+@pytest.fixture
+def parent():
+    """A real frame in a transparent window off the screen."""
+    try:
+        root = npa_module.ctk.CTk()
+    except npa_module.tk.TclError as exc:
+        pytest.skip(f"no window possible: {exc}")
+    root.overrideredirect(True)
+    root.attributes("-alpha", 0.0)
+    root.geometry("1200x600-9000-9000")
+    frame = npa_module.ctk.CTkFrame(root)
+    frame.pack(fill="both", expand=True)
+    yield frame
+    root.destroy()
+
+
+class AtOnce:
+    """A thread that runs in its start(): without a main loop, no other thread can reach the window."""
+
+    def __init__(self, target, **_options):
+        self.start = target
+
+
+def test_the_tab_shows_the_database_then_files_and_reads_again_only_later(parent, tmp_path, monkeypatch):
+    monkeypatch.setattr(npa_module.threading, "Thread", AtOnce)
+    path = database(tmp_path / "incidents.db", *[_inc(f"2026-04-17 09:0{i}:00", f"2026-04-17 09:0{i}:30", "DNS")
+                                                for i in range(3)])
+    tab = NetworkPatternAnalyzer(parent, path)
+    parent.update()
+    assert tab._tiles["count"][0].cget("text") == "3" and tab._tiles["hour"][0].cget("text") == "09 to 10 h"
+    assert "Everything this monitor recorded" in tab.status_label.cget("text")
+    assert [tab.kinds.item(row, "values")[0] for row in tab.kinds.get_children()] == ["Address lookup failing"]
+
+    (tmp_path / "x.json").write_text(json.dumps({"incidents": [dict(_inc("2026-05-01 22:00:00"), id=1)]}))
+    tab.load(tmp_path)
+    parent.update()
+    assert tab._tiles["count"][0].cget("text") == "1" and "1 export files" in tab.status_label.cget("text")
+
+    read = []
+    monkeypatch.setattr(tab, "load", lambda: read.append(1))
+    tab.refresh()  # opened again a moment later
+    assert not read
+    tab._read_at -= npa_module.FRESH_S + 1
+    tab.refresh()
+    assert read
+
+
+def test_an_empty_or_missing_database_says_so(parent, tmp_path, monkeypatch):
+    monkeypatch.setattr(npa_module.threading, "Thread", AtOnce)
+    tab = NetworkPatternAnalyzer(parent, database(tmp_path / "empty.db"))
+    parent.update()
+    assert "has no incidents yet" in tab.status_label.cget("text")
+    tab._db_path = tmp_path / "missing.db"
+    tab.load()
+    parent.update()
+    assert "could not be read" in tab.status_label.cget("text")
+    assert not tab._is_reading  # the next try is possible
 
 
 def test_a_damaged_export_is_named_and_the_rest_is_read(tmp_path):

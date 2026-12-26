@@ -167,6 +167,9 @@ folder that is deleted when it closes, so a path built from `__file__` loses the
 | `system_health_disabled_startup.json` | tools/ | Health Monitor | Disabled startup items backup |
 | `favorites.json` | root | Main.py | User's favorited tools |
 | `watcher.json` | root | Main.py | Message switches, and which problems were told already |
+| `folder_history.db` | tools/ | Folder Size Analyzer | Folder sizes of earlier scans |
+| `dice_state.json` | tools/ | Decision Dice | Mode, own options, best of 3, sound |
+| `config.json` | %APPDATA%/screen_lock/ | Screen Lock | Automatic lock, PIN hash, panic corner |
 | `exports/*.json` | exports/ | Various | Exported reports |
 
 ---

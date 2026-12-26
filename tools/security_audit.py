@@ -55,6 +55,7 @@ from tools._common.security_rules import (
 )
 
 TOOL_NAME = "Security Audit"
+TOOL_PART_OF = "security_and_activity.py"  # the launcher shows that one instead
 TOOL_DESCRIPTION = "Checks startup items, ports, accounts, Wi-Fi and more for risks."
 log = get_logger(__name__)
 
@@ -1113,12 +1114,22 @@ def judge_access_point(old: Dict[str, str], now: Dict[str, str]) -> Optional[Fin
 # ─────────────────────────── UI ───────────────────────────
 
 class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
-    def __init__(self, parent):
+    """The audit's window content.
+
+    Args:
+        parent: Where to build it.
+        window: The window around *parent*, when this is a part of another app.
+            That app then has the title and the administrator button.
+    """
+
+    def __init__(self, parent, window=None):
         super().__init__(parent)
-        self.parent = parent
-        parent.title("Security Audit")
-        parent.geometry("1200x750")
-        parent.minsize(850, 550)
+        self.parent = window or parent
+        self._is_part = window is not None
+        if not self._is_part:
+            parent.title("Security Audit")
+            parent.geometry("1200x750")
+            parent.minsize(850, 550)
 
         state_path = str(data_dir() / "security_audit_state.json")
         self.engine = SecurityAuditEngine(state_path)
@@ -1142,10 +1153,11 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
 
         # Admin badge
         admin = is_admin()
-        badge_color = theme.GOOD if admin else theme.WARN
-        badge_text = "ADMIN" if admin else "USER MODE"
-        ctk.CTkLabel(top, text=f" {badge_text} ", font=("Segoe UI", 12, "bold"),
-                     fg_color=badge_color, text_color=theme.INK, corner_radius=4).pack(side="left", padx=(4, 8))
+        if not self._is_part:
+            badge_color = theme.GOOD if admin else theme.WARN
+            badge_text = "ADMIN" if admin else "USER MODE"
+            ctk.CTkLabel(top, text=f" {badge_text} ", font=("Segoe UI", 12, "bold"),
+                         fg_color=badge_color, text_color=theme.INK, corner_radius=4).pack(side="left", padx=(4, 8))
 
         self.btn_scan = ctk.CTkButton(top, text="▶  Run Full Audit", fg_color=theme.ACCENT,
                                        hover_color=theme.ACCENT_HOVER, width=140, command=self.start_scan)
@@ -1156,7 +1168,7 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         ctk.CTkButton(top, text="Export", width=70,
                       command=self.export_report).pack(side="left", padx=4)
 
-        if not admin:
+        if not admin and not self._is_part:
             ctk.CTkButton(top, text="Run as administrator", width=150,
                           command=self._restart_as_admin).pack(side="left", padx=4)
 

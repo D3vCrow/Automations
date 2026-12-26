@@ -57,14 +57,12 @@ log = get_logger("launcher")
 # The first word found in the tool's name wins, so the special ones come first.
 ICON_MAP = {
     "intrusion": "🛡",
-    "pattern": "📈",
     "network": "🌐",
     "lock": "🔐",
     "dice": "🎲",
     "cleaner": "🧹",
     "folder": "📁",
     "ffmpeg": "🎬",
-    "account": "👤",
     "health": "📊",
     "security": "🔎",
     "monitor": "📊",
@@ -78,6 +76,12 @@ def get_icon(name: str) -> str:
         if key in name_lower:
             return icon
     return "🛠️"
+
+
+def matches_search(tool: dict, query: str) -> bool:
+    """Return True when *query* (lower case) is in the name, text, search words or file name."""
+    fields = ("name", "description", "search_words", "filename")
+    return any(query in (tool.get(field) or "").lower() for field in fields)
 
 
 # -------------------- AST-based tool discovery --------------------
@@ -99,9 +103,10 @@ def _parse_tool_metadata(path: Path) -> Optional[dict]:
         path: Path to a ``.py`` file under the tools folder.
 
     Returns:
-        A dict with keys ``name``, ``description``, ``filename``, ``path``,
-        or None if the file is not a valid tool (parse error, no ``TOOL_NAME``,
-        no ``run_tool`` defined).
+        A dict with keys ``name``, ``description``, ``search_words``,
+        ``filename``, ``path``, ``id``, or None if the file is not a valid tool (parse error, no ``TOOL_NAME``,
+        no ``run_tool`` defined) or says with ``TOOL_PART_OF`` that another
+        tool contains it.
     """
     try:
         source = path.read_text(encoding="utf-8")
@@ -118,16 +123,20 @@ def _parse_tool_metadata(path: Path) -> Optional[dict]:
     tool_name: Optional[str] = None
     tool_desc: Optional[str] = None
     tool_desc_alt: Optional[str] = None
+    search_words = ""
     has_run_tool = False
 
     for node in tree.body:
         if isinstance(node, ast.Assign):
+            if _extract_string_assign(node, "TOOL_PART_OF"):
+                return None
             if tool_name is None:
                 tool_name = _extract_string_assign(node, "TOOL_NAME")
             if tool_desc is None:
                 tool_desc = _extract_string_assign(node, "TOOL_DESC")
             if tool_desc_alt is None:
                 tool_desc_alt = _extract_string_assign(node, "TOOL_DESCRIPTION")
+            search_words = search_words or _extract_string_assign(node, "TOOL_SEARCH_WORDS") or ""
         elif isinstance(node, ast.FunctionDef) and node.name == "run_tool":
             has_run_tool = True
 
@@ -142,6 +151,7 @@ def _parse_tool_metadata(path: Path) -> Optional[dict]:
     return {
         "name": tool_name,
         "description": description,
+        "search_words": search_words,
         "filename": path.name,
         "path": str(path),
         "id": path.name,
@@ -706,16 +716,7 @@ class ToolboxApp(ctk.CTk):
         """Show the tools that match the search, favorites first."""
         # Build filtered list
         fq = (filter_query or "").strip().lower()
-        base: list[dict] = []
-        if fq:
-            for t in self.all_tools:
-                name = t["name"].lower()
-                desc = (t.get("description") or "").lower()
-                fname = (t.get("filename") or "").lower()
-                if fq in name or fq in desc or fq in fname:
-                    base.append(t)
-        else:
-            base = list(self.all_tools)
+        base = [t for t in self.all_tools if matches_search(t, fq)]
 
         # Apply favorites-only filter if enabled
         if getattr(self, "fav_only_var", None) is not None and self.fav_only_var.get():

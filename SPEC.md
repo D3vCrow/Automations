@@ -30,7 +30,9 @@ Automations/
 Every tool in `tools/` must expose:
 - `TOOL_NAME: str` — Display name in the launcher
 - `run_tool()` — Entry point (creates a CTkToplevel window)
-- `TOOL_DESCRIPTION: str` (optional) — Tooltip text
+- `TOOL_DESCRIPTION: str` (optional) — Text on the card, at most 62 letters (two lines)
+- `TOOL_SEARCH_WORDS: str` (optional) — Extra words the launcher's search finds the tool by
+- `TOOL_PART_OF: str` (optional) — File name of the tool that contains this one; the launcher then shows no card for it
 
 ### Launcher (Main.py)
 
@@ -49,17 +51,17 @@ Every tool in `tools/` must expose:
 
 ---
 
-## Tools (10 Active)
+## Tools (9 Cards)
 
-### Network & Security (5 tools)
+### Network & Security (3 cards)
 
 | Tool | File | Lines | Purpose |
 |------|------|-------|---------|
-| Network Stability Monitor Pro | `network_stability_monitor.py` | 3,080 | Live network health monitoring with latency tracking, incident timeline, Wi-Fi analyzer, diagnostics |
+| Network Stability Monitor Pro | `network_stability_monitor.py` | 3,080 | Live network health monitoring with latency tracking, incident timeline, patterns, Wi-Fi analyzer, diagnostics |
 | Network Intrusion Detector Pro | `network_intrusion_detector_pro.py` | 3,063 | LAN device discovery, connection classification (5 levels), threat detection (Flipper Zero, Tor, audio spying), firewall blocking |
-| Security Audit | `security_audit.py` | 1,836 | One-shot system security scan: startup items, processes, ports, filesystem, DNS, accounts, certificates, event logs |
-| Account Activity Monitor | `account_activity_monitor.py` | 2,362 | Windows Event Log monitor: account changes, logon activity, device events, system changes, spy check (camera/mic access, remote tools) |
-| Network Pattern Analyzer | `network_pattern_analyzer.py` | 433 | Network traffic pattern analysis |
+| Security & Activity | `security_and_activity.py` | 93 | One window around the next two; each is built when it is opened first |
+| — Security Audit | `security_audit.py` | 1,711 | One-shot system security scan: startup items, processes, ports, filesystem, DNS, accounts, certificates, event logs |
+| — Account Activity Monitor | `account_activity_monitor.py` | 2,216 | Windows Event Log monitor: account changes, logon activity, device events, system changes, spy check (camera/mic access, remote tools) |
 
 ### System (3 tools)
 
@@ -67,7 +69,7 @@ Every tool in `tools/` must expose:
 |------|------|-------|---------|
 | System Health Monitor | `system_health_monitor.py` | 1,534 | Real-time CPU/RAM/disk/GPU monitoring, process manager, disk analysis, startup management, alerts |
 | System Cleaner Pro | `system_cleaner.py` | 1,197 | RAM/disk cleanup utility |
-| Folder Size Analyzer Pro | `folder_size_analyzer.py` | 603 | Disk usage visualization |
+| Folder Size Analyzer Pro | `folder_size_analyzer.py` | 723 | Disk usage, and what changed since an earlier scan |
 
 ### Media & Utility (2 tools)
 
@@ -102,6 +104,22 @@ Every tool in `tools/` must expose:
 - Threats tab: gauge (LOW→CRITICAL), active threats, Kill/Block/Investigate buttons
 - IP geolocation via ip-api.com (cached)
 - Trust/baseline persistence: `nid_state.json`, `connection_trust.json`
+
+### Network Stability Monitor: Patterns tab
+- `tools/_common/network_patterns.py`, built when the tab is opened first; reads `network_incidents.db`, or export files from a folder
+
+### Folder Size Analyzer Pro
+- One walk measures every folder (`tools/_common/folder_history.py`); folders up to 6 levels below open from memory
+- Complete scans are kept in `folder_history.db`: folders from 1 MB up, 20 scans per scanned folder, one per day after the first day
+- Compares with the newest scan that is at least 10 minutes old; the menu offers the others
+
+### Screen Lock
+- Lock: button, Ctrl+Alt+L (`RegisterHotKey`, so nothing reads the keyboard while unlocked), or after 1-15 idle minutes, but not during a full-screen program
+- Optional PIN of 4-8 digits (`tools/_common/pin.py`, salted PBKDF2). Five wrong tries start a pause of 30 s. It keeps children out, not somebody who knows Ctrl+Alt+Del
+
+### Decision Dice
+- Yes/no with weights, or own options with equal chances; "Best of 3" rolls until one side has two
+- The idle glow stops 15 s after the last use and while another window is in front
 
 ### Security Audit
 - 10 check categories: startup, processes, ports/firewall, filesystem, DNS, accounts, Wi-Fi, USB/devices, browser/certs, event logs
