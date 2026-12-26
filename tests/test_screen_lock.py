@@ -455,13 +455,15 @@ class FakeKeyboard:
     unblock_key = staticmethod(lambda bid: None)
 
     @classmethod
+    def send(cls, name, event_type):
+        """Return what the lock answers: only True lets the key through to Windows."""
+        return cls.handlers[-1](type("Event", (), dict(name=name, scan_code=0, event_type=event_type)))
+
+    @classmethod
     def press(cls, *names):
-        for name in names:
-            event = type("Event", (), dict(name=name, scan_code=0, event_type="down"))
-            cls.handlers[-1](event)
-        for name in names:
-            event = type("Event", (), dict(name=name, scan_code=0, event_type="up"))
-            cls.handlers[-1](event)
+        for event_type in ("down", "up"):
+            for name in names:
+                cls.send(name, event_type)
 
 
 class TestPinAndAutoLock:
@@ -511,6 +513,22 @@ class TestPinAndAutoLock:
         app.parent.update()
         assert not app.locked and not FakeKeyboard.handlers
         assert self.front == []  # the panel itself comes back
+
+    def test_keys_held_since_before_the_lock_are_released_for_windows(self, app):
+        """Ctrl+Alt+L locks while Ctrl and Alt are down. Swallowing their release would leave them stuck."""
+        app._set_pin("2468")
+        app.lock(stay_behind=True)
+        assert [FakeKeyboard.send(name, "up") for name in ("l", "left alt", "left ctrl")] == [True] * 3
+        for name in ("left ctrl", "a", "right alt"):  # pressed during the lock: nothing gets out
+            assert not FakeKeyboard.send(name, "down") and not FakeKeyboard.send(name, "up")
+
+    def test_a_lock_without_an_overlay_can_be_left(self, app, monkeypatch):
+        app._set_pin("2468")
+        monkeypatch.setattr(app, "_show_overlay", lambda: None)  # it failed to appear
+        app.lock()
+        for name in ("ctrl", "alt", "u"):
+            FakeKeyboard.send(name, "down")
+        assert not app.locked and not FakeKeyboard.handlers
 
     def test_with_a_pin_every_way_out_asks_for_it(self, app):
         app._set_pin("2468")

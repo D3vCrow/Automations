@@ -859,9 +859,9 @@ class ScreenLockApp:
         """Unlock, or ask for the PIN when there is one."""
         if not self.locked:
             return
-        if not pin_code.is_set(self._config):
-            self.unlock()
-        elif self._pad is None and self._canvas is not None:
+        if not pin_code.is_set(self._config) or self._canvas is None:
+            self.unlock()  # without an overlay there is no place to type a PIN
+        elif self._pad is None:
             for peer in self._peers:  # no card may dance over the pad
                 peer.alive = False
                 self._canvas.delete(peer.tag)
@@ -1174,6 +1174,10 @@ class ScreenLockApp:
             if event.event_type == _kb.KEY_DOWN:
                 _pressed.add(name)
             elif event.event_type == _kb.KEY_UP:
+                if name not in _pressed:
+                    # Held since before the lock (Ctrl+Alt+L). Windows must see the
+                    # release, or it takes the key for pressed after the unlock.
+                    return True
                 _pressed.discard(name)
 
             if event.event_type != _kb.KEY_DOWN:
