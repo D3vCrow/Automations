@@ -38,7 +38,13 @@ Every tool in `tools/` must expose:
 - Dynamic grid layout (1-4 columns based on window width)
 - Search with 300ms debounce, favorites persistence (`favorites.json`)
 - Single-instance enforcement — re-clicking focuses existing window
-- System stats sidebar (CPU/RAM via psutil)
+- System stats sidebar (CPU/RAM via psutil, free space per drive, internet, last crash)
+- Watcher (`tools/_common/watcher.py`): one background thread with three checks. Each reports a problem once, as a
+  Windows message (`toast.py`) and as a note above the cards (`watcher_ui.py`), then stays silent until it is over
+  - Drives: under 20 GB free, and once more under 8 GB (smaller limits on small drives). Looks every 60 s
+  - Crash: a blue screen or a power loss in the last 7 days, read once per start from the System event log
+  - Internet: no answer from 1.1.1.1 and 8.8.8.8 (port 443) for 60 s. Looks every 20 s, at most 3 messages an hour
+  - "Message settings" in the sidebar turns each check on or off; `watcher.json` keeps that and what was told already
 - Keyboard shortcuts: Ctrl+F (search), Enter (launch first match)
 
 ---

@@ -166,6 +166,7 @@ folder that is deleted when it closes, so a path built from `__file__` loses the
 | `connection_trust.json` | tools/ | Intrusion Detector | Trusted/untrusted remote IPs |
 | `system_health_disabled_startup.json` | tools/ | Health Monitor | Disabled startup items backup |
 | `favorites.json` | root | Main.py | User's favorited tools |
+| `watcher.json` | root | Main.py | Message switches, and which problems were told already |
 | `exports/*.json` | exports/ | Various | Exported reports |
 
 ---
