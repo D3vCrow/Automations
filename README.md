@@ -55,6 +55,7 @@ file dropped into `tools/`; the launcher finds it, no registration needed.
 ## Architecture
 
 - **Launcher (`Main.py`)** — scans `tools/` with `importlib`, renders a responsive grid, and enforces single-instance windows. A tool only needs to expose `TOOL_NAME` and `run_tool()`.
+- **Watcher** — while the launcher is open, it reports a full drive, a Windows crash or a long internet drop, once per problem, as a Windows message and as a note with a button to the tool that helps.
 - **Threading** — background work uses a worker-thread + queue pattern; the UI is only ever updated from the main thread via `after()`.
 - **Subprocess safety** — every external call runs hidden (`CREATE_NO_WINDOW`) through the shared `_common.subprocess` helpers.
 - **Portable builds** — four tools ship as standalone PyInstaller executables; launchers import the canonical `tools/` package (no source duplication — a test guards against drift).

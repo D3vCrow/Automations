@@ -30,6 +30,8 @@ from tools._common.app_windows import app_windows, ask_to_close, bring_to_front
 from tools._common.atomic_io import atomic_write_json, read_json
 from tools._common.logging import get_log_dir, get_logger
 from tools._common.ui_fast import run_in_steps
+from tools._common.watcher import Watcher
+from tools._common.watcher_ui import WatchLines, WatchNotes, WatchView
 
 # -------------------- Global Configuration --------------------
 BASE_DIR = Path(__file__).resolve().parent
@@ -37,6 +39,7 @@ TOOL_FOLDER = BASE_DIR / "tools"
 FAVORITES_PATH = BASE_DIR / "favorites.json"
 LAUNCH_COUNTS_PATH = BASE_DIR / "launch_counts.json"
 TOOL_CACHE_PATH = BASE_DIR / "tool_cache.json"
+WATCHER_PATH = BASE_DIR / "watcher.json"
 MAX_COLUMNS = 4
 # FFmpeg Studio may need up to 30 s to finish a video file.
 CLOSE_TIMEOUT_S = 35.0
@@ -245,14 +248,17 @@ class ToolboxApp(ctk.CTk):
         self._card_steps: Optional[Iterator[None]] = None
         self._empty_lbl: Optional[ctk.CTkLabel] = None
 
+        self.watcher = Watcher(WATCHER_PATH)
         self._build_sidebar()
         self._build_main_content()
+        self.watch_view = WatchView(self, self.watcher, self.watch_lines, self.watch_notes)
 
         # Initialize
         self._last_columns: Optional[int] = None
         self._resize_job: Optional[str] = None
         # Cards come right after the window shows, when its width is known.
         self.after(20, self.refresh_tools)
+        self.watcher.start()
         self._start_stats_loop()
         self._start_proc_reaper()
 
@@ -285,6 +291,8 @@ class ToolboxApp(ctk.CTk):
                      text_color=theme.TEXT_FAINT).pack(anchor="w", padx=20)
         self.cpu_label, self.cpu_bar = self._build_meter("CPU")
         self.ram_label, self.ram_bar = self._build_meter("Memory")
+        self.watch_lines = WatchLines(self.sidebar)
+        self.watch_lines.pack(fill="x", padx=20, pady=(6, 0))
 
         self.quit_btn = ctk.CTkButton(self.sidebar, text="Exit", command=self._on_close)
         self.quit_btn.pack(side="bottom", pady=(5, 20), padx=20)
@@ -292,6 +300,9 @@ class ToolboxApp(ctk.CTk):
         self.troubleshoot_btn.pack(side="bottom", pady=5, padx=20)
         self.refresh_btn = ctk.CTkButton(self.sidebar, text="Refresh tools", command=self.refresh_tools)
         self.refresh_btn.pack(side="bottom", pady=5, padx=20)
+        self.messages_btn = ctk.CTkButton(
+            self.sidebar, text="Message settings", command=lambda: self.watch_view.open_settings())
+        self.messages_btn.pack(side="bottom", pady=5, padx=20)
 
     def _build_meter(self, name: str) -> tuple[ctk.CTkLabel, ctk.CTkProgressBar]:
         """Build one "name ... 42%" line with a bar below it."""
@@ -333,6 +344,9 @@ class ToolboxApp(ctk.CTk):
         # Tool Scroll Area
         self.scroll_canvas = ctk.CTkScrollableFrame(self.content_frame, corner_radius=0, fg_color="transparent")
         self.scroll_canvas.pack(fill="both", expand=True)
+        # Appears between the search row and the cards when there is something to tell.
+        self.watch_notes = WatchNotes(self.content_frame, self.header,
+                                      open_tool=self._open_tool, tool_name=self._tool_name)
 
         # Inner grid frame
         self.grid_frame = ctk.CTkFrame(self.scroll_canvas, fg_color="transparent")
@@ -527,6 +541,17 @@ class ToolboxApp(ctk.CTk):
 
         log.info("spawned %s pid=%d log=%s", tool_id, proc.pid, log_file)
 
+    def _open_tool(self, tool_id: str) -> None:
+        """Open the tool with this id, if it is there."""
+        for tool in self.all_tools:
+            if tool["id"] == tool_id:
+                self._launch_tool(tool)
+                return
+
+    def _tool_name(self, tool_id: str) -> str:
+        """Return the tool's name, or "" when it is missing."""
+        return next((t["name"] for t in self.all_tools if t["id"] == tool_id), "")
+
     def _show_open(self, tool_id: str, is_open: bool) -> None:
         """Mark the tool's card as open, or not."""
         label = self._open_labels.get(tool_id)
@@ -637,6 +662,7 @@ class ToolboxApp(ctk.CTk):
             ):
                 return
         self._closing = True
+        self.watcher.stop()
         self.withdraw()
         for proc in running.values():
             if not ask_to_close(proc.pid):
@@ -818,6 +844,10 @@ class ToolboxApp(ctk.CTk):
                 self.ram_bar.set(ram / 100)
             except Exception:
                 pass
+            try:
+                self.watch_view.refresh()
+            except Exception:  # noqa: BLE001 - boundary: the meters go on without the watcher
+                log.exception("the watcher could not be shown")
             self.after(2000, poll)
         poll()
 
