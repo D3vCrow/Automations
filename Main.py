@@ -57,14 +57,12 @@ log = get_logger("launcher")
 # The first word found in the tool's name wins, so the special ones come first.
 ICON_MAP = {
     "intrusion": "🛡",
-    "pattern": "📈",
     "network": "🌐",
     "lock": "🔐",
     "dice": "🎲",
     "cleaner": "🧹",
     "folder": "📁",
     "ffmpeg": "🎬",
-    "account": "👤",
     "health": "📊",
     "security": "🔎",
     "monitor": "📊",
@@ -101,7 +99,8 @@ def _parse_tool_metadata(path: Path) -> Optional[dict]:
     Returns:
         A dict with keys ``name``, ``description``, ``filename``, ``path``,
         or None if the file is not a valid tool (parse error, no ``TOOL_NAME``,
-        no ``run_tool`` defined).
+        no ``run_tool`` defined) or says with ``TOOL_PART_OF`` that another
+        tool contains it.
     """
     try:
         source = path.read_text(encoding="utf-8")
@@ -122,6 +121,8 @@ def _parse_tool_metadata(path: Path) -> Optional[dict]:
 
     for node in tree.body:
         if isinstance(node, ast.Assign):
+            if _extract_string_assign(node, "TOOL_PART_OF"):
+                return None
             if tool_name is None:
                 tool_name = _extract_string_assign(node, "TOOL_NAME")
             if tool_desc is None:

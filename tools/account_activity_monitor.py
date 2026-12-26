@@ -50,6 +50,7 @@ except ImportError:
 # ─────────────────────────────────────────────
 
 TOOL_NAME = "Account Activity Monitor"
+TOOL_PART_OF = "security_and_activity.py"  # the launcher shows that one instead
 TOOL_DESCRIPTION = "Shows logins, account changes, and camera and microphone use."
 
 log = get_logger(__name__)
@@ -1041,12 +1042,22 @@ class ActivityMonitorEngine:
 # ─────────────────────────────────────────────
 
 class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
-    def __init__(self, parent):
+    """The monitor's window content.
+
+    Args:
+        parent: Where to build it.
+        window: The window around *parent*, when this is a part of another app.
+            That app then has the title and the administrator button.
+    """
+
+    def __init__(self, parent, window=None):
         super().__init__(parent, corner_radius=10)
-        self.parent = parent
-        parent.title(TOOL_NAME)
-        parent.geometry("1300x750")
-        parent.minsize(900, 550)
+        self.parent = window or parent
+        self._is_part = window is not None
+        if not self._is_part:
+            parent.title(TOOL_NAME)
+            parent.geometry("1300x750")
+            parent.minsize(900, 550)
 
         self.running = True
         self.engine = ActivityMonitorEngine()
@@ -1096,8 +1107,9 @@ class App(ctk.CTkFrame if HAS_CTK else tk.Frame):
         if not self.engine._admin:
             banner = ctk.CTkFrame(self, fg_color=theme.WARN_TINT, height=30)
             banner.pack(fill="x", padx=6, pady=(6, 0))
-            ctk.CTkButton(banner, text="Run as administrator", width=150, height=24,
-                          command=self._restart_as_admin).pack(side="right", padx=8, pady=4)
+            if not self._is_part:
+                ctk.CTkButton(banner, text="Run as administrator", width=150, height=24,
+                              command=self._restart_as_admin).pack(side="right", padx=8, pady=4)
             self._admin_label = ctk.CTkLabel(banner,
                 text="⚠ Logins, account changes and security settings are hidden, because Windows shows them only to an administrator.",
                 font=("Segoe UI", 12), text_color=C_ORANGE)
