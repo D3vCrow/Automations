@@ -4,7 +4,9 @@ screen_lock.py
 SCREEN LOCK (Kid-Safe)
 - Transparent overlay covers every monitor (virtual screen span)
 - Adjustable opacity slider
+- Lock: button, Ctrl + Alt + L from any program, or by itself when nobody uses the PC
 - Unlock: Ctrl + Alt + U  (always) / optional ESC toggle (hidden config)
+- Optional PIN: every way to unlock then asks for it on a number pad
 - Triple-click panic unlock in a configurable corner (1.5s window)
 - Blocks Alt+Tab, Alt+F4, Win keys and Ctrl+Shift+Esc when keyboard hook is live
 - Crash-orphan recovery via PID flag at %APPDATA%\\screen_lock\\locked.flag
@@ -31,10 +33,11 @@ from collections import deque
 from datetime import datetime
 from pathlib import Path
 from tkinter import messagebox
-from typing import Optional
+from typing import Callable, Optional
 
 import customtkinter as ctk
-from tools._common import ui_theme as theme
+from tools._common import desktop_input, pin as pin_code, ui_theme as theme
+from tools._common.threadsafe import safe_after
 
 try:
     import keyboard as _kb
@@ -56,7 +59,16 @@ DEFAULT_CONFIG = {
     "panic_corner": "top-left",   # one of: top-left, top-right, bottom-left, bottom-right
     "panic_target_px": 40,
     "panic_window_s": 1.5,
+    "auto_lock_min": 0,           # 0 = off
+    "pin_salt": "",
+    "pin_hash": "",               # empty = no PIN
 }
+
+PANEL_SIZE = (430, 475)
+AUTO_LOCK_CHOICES = {0: "Off", 1: "After 1 minute", 2: "After 2 minutes", 5: "After 5 minutes",
+                     10: "After 10 minutes", 15: "After 15 minutes"}
+IDLE_LOOK_MS = 5000
+PAD_CLOSES_S = 10.0  # the number pad goes away when nobody types
 
 
 def get_config_dir() -> Path:
@@ -569,6 +581,93 @@ def _find_spawn(peers: list, sw: int, sh: int, margin: int = 30) -> tuple[int, i
 #  Main application
 # ─────────────────────────────────────────────
 
+class PinPad:
+    """The number pad in the middle of the overlay, for the keyboard and the mouse.
+
+    Args:
+        canvas: The overlay's canvas.
+        cx: Middle of the pad.
+        cy: Middle of the pad.
+        press: Called with "0" to "9", "backspace" or "enter" for a clicked key.
+    """
+
+    KEY, GAP, EDGE = 72, 10, 26
+    _ROWS = (("1", "2", "3"), ("4", "5", "6"), ("7", "8", "9"), ("backspace", "0", "enter"))
+    _LABELS = {"backspace": "⌫", "enter": "OK"}
+
+    def __init__(self, canvas: tk.Canvas, cx: int, cy: int, press: Callable[[str], None]) -> None:
+        self._canvas = canvas
+        width = 3 * self.KEY + 2 * self.GAP + 2 * self.EDGE
+        height = 4 * self.KEY + 3 * self.GAP + 2 * self.EDGE + 92
+        left, top = cx - width // 2, cy - height // 2
+        canvas.create_rectangle(left, top, left + width, top + height, fill=theme.SURFACE,
+                                outline=theme.CONTROL_HOVER, tags="pad")
+        self._dots = canvas.create_text(cx, top + 34, text="", fill=theme.TEXT, tags="pad",
+                                        font=(theme.FONT_FAMILY, -26))
+        self._words = canvas.create_text(cx, top + 72, text="", fill=theme.TEXT_MUTED, tags="pad",
+                                         font=(theme.FONT_FAMILY, -14))
+        for row, keys in enumerate(self._ROWS):
+            for column, key in enumerate(keys):
+                x = left + self.EDGE + column * (self.KEY + self.GAP)
+                y = top + self.EDGE + 82 + row * (self.KEY + self.GAP)
+                tag = f"pad_{key}"
+                fill = theme.ACCENT if key == "enter" else theme.CONTROL
+                canvas.create_rectangle(x, y, x + self.KEY, y + self.KEY, fill=fill, outline="", tags=("pad", tag))
+                canvas.create_text(x + self.KEY // 2, y + self.KEY // 2, text=self._LABELS.get(key, key),
+                                   fill=theme.TEXT, font=(theme.FONT_FAMILY, -22, "bold"), tags=("pad", tag))
+                canvas.tag_bind(tag, "<Button-1>", lambda _e, k=key: press(k))
+
+    def show(self, digits: int, words: str, color: str = theme.TEXT_MUTED) -> None:
+        """Show how many digits are typed, and one line of text."""
+        self._canvas.itemconfigure(self._dots, text="● " * digits if digits else "—")
+        self._canvas.itemconfigure(self._words, text=words, fill=color)
+        self._canvas.tag_raise("pad")
+
+    def close(self) -> None:
+        """Take the pad off the overlay."""
+        self._canvas.delete("pad")
+
+
+class PinDialog(ctk.CTkToplevel):
+    """Asks for a new PIN, twice, so that a typing mistake locks nobody out."""
+
+    def __init__(self, parent, save: Callable[[str], None]) -> None:
+        super().__init__(parent)
+        self.title("PIN to unlock")
+        self.geometry("360x275")
+        self.resizable(False, False)
+        self._save = save
+        self._entries = []
+        for label in (f"New PIN, {pin_code.SHORTEST} to {pin_code.LONGEST} digits", "The same PIN again"):
+            ctk.CTkLabel(self, text=label, anchor="w").pack(fill="x", padx=24, pady=(14, 2))
+            entry = ctk.CTkEntry(self, show="●", height=34)
+            entry.pack(fill="x", padx=24)
+            entry.bind("<Return>", lambda _e: self._done())
+            self._entries.append(entry)
+        self._words = ctk.CTkLabel(self, text="", text_color=theme.BAD, height=20)
+        self._words.pack(pady=(8, 0))
+        ctk.CTkLabel(self, text="Forgotten? Restart the PC. The lock does not come back by itself.", height=18,
+                     font=ctk.CTkFont(size=11), text_color=theme.TEXT_FAINT).pack()
+        row = ctk.CTkFrame(self, fg_color="transparent")
+        row.pack(side="bottom", fill="x", padx=24, pady=16)
+        ctk.CTkButton(row, text="Save", width=100, fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER,
+                      command=self._done).pack(side="right")
+        ctk.CTkButton(row, text="Cancel", width=100, command=self.destroy).pack(side="right", padx=8)
+        self.bind("<Escape>", lambda _e: self.destroy())
+        theme.attach_popup(self, parent)
+        self.after(150, self._entries[0].focus_set)
+
+    def _done(self) -> None:
+        first, second = (entry.get() for entry in self._entries)
+        if not pin_code.is_valid(first):
+            self._words.configure(text=f"Use {pin_code.SHORTEST} to {pin_code.LONGEST} digits and nothing else")
+        elif first != second:
+            self._words.configure(text="The two are not the same")
+        else:
+            self._save(first)
+            self.destroy()
+
+
 class ScreenLockApp:
     def __init__(self, parent: ctk.CTkToplevel):
         self.parent = parent
@@ -585,15 +684,32 @@ class ScreenLockApp:
         self._panic_detector = TripleClickDetector(
             window_s=float(self._config.get("panic_window_s", 1.5))
         )
+        self._entry = pin_code.PinEntry(lambda typed: pin_code.matches(typed, self._config))
+        self._pad: Optional[PinPad] = None
+        self._pad_until = 0.0
+        self._middle = (0, 0)               # of the main monitor, on the canvas
+        self._return_to: Optional[int] = None  # the window that had the keyboard before the lock
+        self._auto_lock_failed = False
+        self._hotkey: Optional[desktop_input.GlobalHotkey] = None
 
         self._build_ui()
+
+    def start_helpers(self) -> None:
+        """Claim the lock shortcut and begin to look for an unused PC."""
+        self._hotkey = desktop_input.GlobalHotkey(
+            desktop_input.MOD_CONTROL | desktop_input.MOD_ALT, ord("L"),
+            lambda: safe_after(self.parent, 0, lambda: self.lock(stay_behind=True)))
+        if not self._hotkey.start():
+            self.lbl_lock.configure(text="Lock:  only with the button. Another program uses Ctrl + Alt + L",
+                                    text_color=theme.WARN)
+        self._look_for_idle()
 
     # ── Control panel UI ────────────────────────
 
     def _build_ui(self):
         w = self.parent
         w.title("Screen Lock – Kid Safe")
-        w.geometry("430x340")
+        w.geometry(f"{PANEL_SIZE[0]}x{PANEL_SIZE[1]}")
         w.resizable(False, False)
 
         ctk.CTkLabel(w, text="🔐  Screen Lock",
@@ -627,22 +743,37 @@ class ScreenLockApp:
                       height=50, fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER,
                       command=self.lock).pack(padx=20, pady=10, fill="x")
 
+        # Lock by itself, and the PIN
+        card = ctk.CTkFrame(w)
+        card.pack(fill="x", padx=20, pady=(4, 8))
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=(10, 0))
+        ctk.CTkLabel(row, text="Lock by itself", font=ctk.CTkFont(size=13, weight="bold")).pack(side="left")
+        self.auto_menu = ctk.CTkOptionMenu(row, values=list(AUTO_LOCK_CHOICES.values()), width=160, height=28,
+                                           fg_color=theme.CONTROL, button_color=theme.CONTROL,
+                                           button_hover_color=theme.CONTROL_HOVER, command=self._on_auto_lock)
+        self.auto_menu.set(AUTO_LOCK_CHOICES[self._auto_lock_minutes()])
+        self.auto_menu.pack(side="right")
+        ctk.CTkLabel(card, text="When nobody uses the PC. Not during a full-screen video or game.", height=18,
+                     font=ctk.CTkFont(size=12), text_color=theme.TEXT_FAINT).pack(anchor="w", padx=14)
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=(8, 12))
+        ctk.CTkLabel(row, text="PIN to unlock", font=ctk.CTkFont(size=13, weight="bold")).pack(side="left")
+        self.btn_pin = ctk.CTkButton(row, text="", width=100, height=28, command=self._ask_new_pin)
+        self.btn_pin.pack(side="right")
+        self.btn_no_pin = ctk.CTkButton(row, text="Turn off", width=80, height=28, command=self._drop_pin)
+
         # Unlock shortcut is documented HERE (unlocked control panel) only.
         # It is deliberately NOT drawn on the overlay, where a child could
         # read it. ESC-unlock is a hidden toggle in config.json.
-        ctk.CTkLabel(
-            w,
-            text="Unlock:  Ctrl + Alt + U",
-            font=ctk.CTkFont(size=12),
-            text_color=theme.TEXT_FAINT,
-        ).pack(pady=(2, 0))
-        panic_corner = self._config.get("panic_corner", "top-left")
-        ctk.CTkLabel(
-            w,
-            text=f"Panic unlock:  triple-click {panic_corner} corner",
-            font=ctk.CTkFont(size=12),
-            text_color=theme.TEXT_FAINT,
-        ).pack(pady=(0, 6))
+        self.lbl_lock = ctk.CTkLabel(w, text="Lock:  Ctrl + Alt + L, from any program", height=20,
+                                     font=ctk.CTkFont(size=12), text_color=theme.TEXT_FAINT)
+        self.lbl_lock.pack()
+        self.lbl_unlock = ctk.CTkLabel(w, text="", height=20, font=ctk.CTkFont(size=12), text_color=theme.TEXT_FAINT)
+        self.lbl_unlock.pack()
+        self.lbl_help = ctk.CTkLabel(w, text="", height=20, font=ctk.CTkFont(size=12), text_color=theme.TEXT_FAINT)
+        self.lbl_help.pack()
+        self._show_pin_state()
 
         if not HAS_KEYBOARD:
             ctk.CTkLabel(w, text="⚠  'keyboard' library not found\n    pip install keyboard",
@@ -654,28 +785,131 @@ class ScreenLockApp:
         if self._overlay and self._overlay.winfo_exists():
             self._overlay.attributes("-alpha", float(val))
 
+    # ── Settings ─────────────────────────────────
+
+    def _auto_lock_minutes(self) -> int:
+        minutes = self._config.get("auto_lock_min", 0)
+        return minutes if minutes in AUTO_LOCK_CHOICES else 0
+
+    def _on_auto_lock(self, choice: str) -> None:
+        self._config["auto_lock_min"] = next(m for m, words in AUTO_LOCK_CHOICES.items() if words == choice)
+        self._auto_lock_failed = False
+        save_config(self._config)
+
+    def _ask_new_pin(self) -> None:
+        PinDialog(self.parent, self._set_pin)
+
+    def _set_pin(self, pin: str) -> None:
+        self._config.update(pin_code.make(pin))
+        save_config(self._config)
+        self._show_pin_state()
+
+    def _drop_pin(self) -> None:
+        self._config.update(pin_salt="", pin_hash="")
+        save_config(self._config)
+        self._show_pin_state()
+
+    def _show_pin_state(self) -> None:
+        """Make the button and the help fit: with a PIN or without."""
+        has_pin = pin_code.is_set(self._config)
+        self.btn_pin.configure(text="Change" if has_pin else "Set a PIN")
+        if has_pin:
+            self.btn_no_pin.pack(side="right", padx=(0, 8))
+        else:
+            self.btn_no_pin.pack_forget()
+        corner = self._config.get("panic_corner", "top-left")
+        then = ", then the PIN" if has_pin else ""
+        self.lbl_unlock.configure(text=f"Unlock:  Ctrl + Alt + U{then}")
+        self.lbl_help.configure(text=f"Or:  3 quick clicks in the {corner} corner{then}")
+
+    def _look_for_idle(self) -> None:
+        """Lock when nobody used the PC for the chosen time."""
+        minutes = self._auto_lock_minutes()
+        if (minutes and not self.locked and not self._auto_lock_failed
+                and desktop_input.idle_seconds() >= minutes * 60 and not desktop_input.is_full_screen_busy()):
+            self.lock(stay_behind=True)
+            self._auto_lock_failed = not self.locked  # one error message is enough
+        self.parent.after(IDLE_LOOK_MS, self._look_for_idle)
+
     # ── Lock / Unlock ────────────────────────────
 
-    def lock(self):
+    def lock(self, stay_behind: bool = False):
+        """Cover the screens and swallow the keyboard.
+
+        Args:
+            stay_behind: After the unlock, bring back the window that was in
+                front instead of this one.
+        """
         if self.locked:
             return
+        return_to = desktop_input.window_in_front() if stay_behind else None
         # Install the keyboard hook FIRST. If the install fails we must
         # surface the error and refuse to enter locked state — the old code
         # silently pretended it was locked, so any keypress slipped through.
         if not self._install_hook():
             return
         self.locked = True
+        self._return_to = return_to
         write_lock_flag()
         self._show_overlay()
-        self.parent.withdraw()
+        if not stay_behind:
+            self.parent.withdraw()
+
+    def request_unlock(self) -> None:
+        """Unlock, or ask for the PIN when there is one."""
+        if not self.locked:
+            return
+        if not pin_code.is_set(self._config):
+            self.unlock()
+        elif self._pad is None and self._canvas is not None:
+            for peer in self._peers:  # no card may dance over the pad
+                peer.alive = False
+                self._canvas.delete(peer.tag)
+            self._overlay.attributes("-alpha", max(0.94, self.alpha_var.get()))
+            self._pad = PinPad(self._canvas, *self._middle, self._press_pin)
+            self._entry.digits = ""
+            self._pad_until = time.monotonic() + PAD_CLOSES_S
+            self._show_pin("typing")
+
+    def _press_pin(self, key: str) -> None:
+        """Take one key for the PIN, from the keyboard or from the pad."""
+        if self._pad is None:
+            return
+        self._pad_until = time.monotonic() + PAD_CLOSES_S
+        answer = self._entry.press(key.lower(), time.monotonic())
+        if answer == "right":
+            self.unlock()
+        elif answer == "closed":
+            self._close_pad()
+        else:
+            self._show_pin(answer)
+
+    def _show_pin(self, answer: str) -> None:
+        wait = self._entry.pause_left(time.monotonic())
+        if wait:
+            self._pad.show(0, f"Too many tries. Wait {math.ceil(wait)} s", theme.WARN)
+        elif answer == "wrong":
+            self._pad.show(0, "Wrong PIN", theme.BAD)
+        else:
+            self._pad.show(len(self._entry.digits), "Type the PIN, then Enter")
+
+    def _close_pad(self) -> None:
+        if self._pad is not None:
+            self._pad.close()
+            self._pad = None
+            self._overlay.attributes("-alpha", self.alpha_var.get())
 
     def unlock(self):
         if not self.locked:
             return
         self.locked = False
+        self._pad = None
         self._remove_hook()
         clear_lock_flag()
         self._hide_overlay()
+        if self._return_to:
+            desktop_input.bring_back(self._return_to)
+            return
         self.parent.deiconify()
         self.parent.lift()
         self.parent.focus_force()
@@ -691,6 +925,7 @@ class ScreenLockApp:
         fallback_h = ov.winfo_screenheight()
         ox, oy, sw, sh = get_virtual_screen_rect(fallback=(fallback_w, fallback_h))
         ov.geometry(f"{sw}x{sh}+{ox}+{oy}")
+        self._middle = (fallback_w // 2 - ox, fallback_h // 2 - oy)
         ov.configure(bg=theme.INSET)
         ov.attributes("-alpha", self.alpha_var.get())
         ov.attributes("-topmost", True)
@@ -751,6 +986,8 @@ class ScreenLockApp:
         self._canvas.tag_raise("hud")
         self._canvas.tag_raise("hud_clock")
         self._canvas.tag_raise("hud_date")
+        if self._pad is not None:
+            self._canvas.tag_raise("pad")
 
     def _tick_clock(self):
         canvas = self._canvas
@@ -764,6 +1001,11 @@ class ScreenLockApp:
         now = datetime.now()
         canvas.itemconfigure("hud_clock", text=now.strftime("%H:%M:%S"))
         canvas.itemconfigure("hud_date",  text=now.strftime("%A, %d %B %Y"))
+        if self._pad is not None:
+            if time.monotonic() > self._pad_until:
+                self._close_pad()
+            elif self._entry.pause_left(time.monotonic()):
+                self._show_pin("wait")
         self._raise_hud()
         canvas.after(1000, self._tick_clock)
 
@@ -803,6 +1045,13 @@ class ScreenLockApp:
             self._overlay = None
 
     # ── Popup spawning ───────────────────────────
+
+    def _on_key(self, key_name: str) -> None:
+        """Send one key to the number pad, or show it as a card."""
+        if self._pad is not None:
+            self._press_pin(key_name)
+        else:
+            self._spawn_card(key_name)
 
     def _spawn_card(self, key_name: str):
         canvas = self._canvas
@@ -854,6 +1103,9 @@ class ScreenLockApp:
             if not canvas.winfo_exists():
                 return
         except tk.TclError:
+            return
+
+        if self._pad is not None:
             return
 
         # Prune dead peers to prevent memory leak
@@ -945,7 +1197,7 @@ class ScreenLockApp:
             canvas = app._canvas
             if canvas is not None:
                 try:
-                    canvas.after(0, lambda n=event.name: app._spawn_card(n))
+                    canvas.after(0, lambda n=event.name: app._on_key(n))
                 except tk.TclError:
                     pass
 
@@ -1049,6 +1301,8 @@ class ScreenLockApp:
             print("[screen_lock] keyboard hook removed", file=sys.stderr)
 
     def cleanup(self):
+        if self._hotkey is not None:
+            self._hotkey.stop()
         self._remove_hook()
         self._hide_overlay()
         # Clear the flag on graceful shutdown so we don't false-positive the
@@ -1069,9 +1323,9 @@ def _is_unlock_combo(pressed: set[str], name: str, scan_code: int) -> bool:
 def _schedule_unlock(app: ScreenLockApp):
     try:
         if app._canvas and app._canvas.winfo_exists():
-            app._canvas.after(0, app.unlock)
+            app._canvas.after(0, app.request_unlock)
         else:
-            app.unlock()
+            app.request_unlock()
     except tk.TclError:
         pass
 
@@ -1096,7 +1350,7 @@ def run_tool():
 
         root.protocol("WM_DELETE_WINDOW", on_close)
         root.update_idletasks()
-        w, h = 430, 380
+        w, h = PANEL_SIZE
         x = (root.winfo_screenwidth()  - w) // 2
         y = (root.winfo_screenheight() - h) // 2
         root.geometry(f"{w}x{h}+{x}+{y}")
@@ -1104,6 +1358,7 @@ def run_tool():
         root.focus_force()
         root.attributes("-topmost", True)
         root.after(250, lambda: root.attributes("-topmost", False))
+        app.start_helpers()
 
     except Exception as e:  # noqa: BLE001 - boundary: surface any startup fault to UI
         messagebox.showerror("Screen Lock", f"Startup error:\n{e}")

@@ -437,3 +437,154 @@ class TestUnlockCombo:
 
     def test_other_keys_stay_locked(self, press):
         assert press(self.CTRL, self.ALT, ("i", 23), ("\u03b9", 23)) == 0
+
+
+class FakeKeyboard:
+    """Takes the hook without touching the real keyboard."""
+
+    KEY_DOWN, KEY_UP = "down", "up"
+    handlers: list = []
+
+    @classmethod
+    def hook(cls, handler, suppress=False):
+        cls.handlers.append(handler)
+        return handler
+
+    unhook = staticmethod(lambda hook: FakeKeyboard.handlers.remove(hook))
+    block_key = staticmethod(lambda combo: combo)
+    unblock_key = staticmethod(lambda bid: None)
+
+    @classmethod
+    def press(cls, *names):
+        for name in names:
+            event = type("Event", (), dict(name=name, scan_code=0, event_type="down"))
+            cls.handlers[-1](event)
+        for name in names:
+            event = type("Event", (), dict(name=name, scan_code=0, event_type="up"))
+            cls.handlers[-1](event)
+
+
+class TestPinAndAutoLock:
+    """The lock with a fake keyboard and a small, invisible overlay."""
+
+    @pytest.fixture
+    def app(self, appdata, monkeypatch):
+        FakeKeyboard.handlers = []
+        monkeypatch.setattr(screen_lock, "_kb", FakeKeyboard, raising=False)
+        monkeypatch.setattr(screen_lock, "HAS_KEYBOARD", True)
+        monkeypatch.setattr(screen_lock.desktop_input, "bring_back", lambda handle: self.front.append(handle))
+        monkeypatch.setattr(screen_lock.desktop_input, "window_in_front", lambda: 4711)
+        self.front = []
+        tk = screen_lock.tk
+        try:
+            root = screen_lock.ctk.CTk()
+        except tk.TclError as exc:
+            pytest.skip(f"no window possible: {exc}")
+        root.overrideredirect(True)
+        root.attributes("-alpha", 0.0)
+
+        def small_overlay(app):
+            app._overlay = tk.Toplevel(root)
+            app._overlay.overrideredirect(True)
+            app._overlay.geometry("400x500-9000-9000")
+            app._canvas = tk.Canvas(app._overlay, width=400, height=500)
+            app._canvas.pack()
+            app._middle = (200, 250)
+            app._canvas.update()  # gives the canvas its size
+            app._tick_clock()
+
+        monkeypatch.setattr(screen_lock.ScreenLockApp, "_show_overlay", small_overlay)
+        app = screen_lock.ScreenLockApp(root)
+        root.geometry("430x500-9000-9000")
+        root.update()
+        yield app
+        app.cleanup()
+        root.destroy()
+
+    @staticmethod
+    def words(app):
+        return app._canvas.itemcget(app._pad._words, "text")
+
+    def test_without_a_pin_the_shortcut_unlocks_at_once(self, app):
+        app.lock()
+        FakeKeyboard.press("ctrl", "alt", "u")
+        app.parent.update()
+        assert not app.locked and not FakeKeyboard.handlers
+        assert self.front == []  # the panel itself comes back
+
+    def test_with_a_pin_every_way_out_asks_for_it(self, app):
+        app._set_pin("2468")
+        assert "then the PIN" in app.lbl_unlock.cget("text")
+        app.lock(stay_behind=True)
+        for ask in (lambda: FakeKeyboard.press("ctrl", "alt", "u"),
+                    lambda: [app._on_panic_click(None) for _ in range(3)]):
+            ask()
+            app.parent.update()
+            assert app.locked and app._pad is not None
+            FakeKeyboard.press("esc")
+            app.parent.update()
+            assert app.locked and app._pad is None
+        FakeKeyboard.press("ctrl", "alt", "u")
+        FakeKeyboard.press("1", "1", "1", "1", "enter")
+        app.parent.update()
+        assert app.locked and self.words(app) == "Wrong PIN"
+        FakeKeyboard.press("2", "4", "6", "8")
+        app.parent.update()
+        assert app._canvas.itemcget(app._pad._dots, "text").count("\u25cf") == 4
+        app._canvas.event_generate("<Button-1>", x=0, y=0)  # beside the pad: nothing
+        FakeKeyboard.press("enter")
+        app.parent.update()
+        assert not app.locked
+        assert self.front == [4711]  # the program that was in front, not the panel
+
+    def test_keys_go_to_the_pad_and_not_to_the_cards(self, app):
+        app._set_pin("2468")
+        app.lock()
+        FakeKeyboard.press("a")
+        app.parent.update()
+        assert len(app._peers) == 1
+        app.request_unlock()
+        FakeKeyboard.press("5")
+        app.parent.update()
+        assert app._entry.digits == "5"
+        assert not any(peer.alive for peer in app._peers)
+        app._pad_until = 0.0  # nobody types any more
+        app._tick_clock()
+        assert app._pad is None and app.locked
+
+    def test_turning_the_pin_off_removes_it_from_the_file(self, app):
+        app._set_pin("2468")
+        assert screen_lock.load_config()["pin_hash"]
+        app._drop_pin()
+        assert screen_lock.load_config()["pin_hash"] == ""
+        app.lock()
+        app.request_unlock()
+        assert not app.locked
+
+    def test_an_unused_pc_locks_itself_but_not_during_a_film(self, app, monkeypatch):
+        now = {"idle": 0.0, "film": False}
+        monkeypatch.setattr(screen_lock.desktop_input, "idle_seconds", lambda: now["idle"])
+        monkeypatch.setattr(screen_lock.desktop_input, "is_full_screen_busy", lambda: now["film"])
+        now["idle"] = 9999.0
+        app._look_for_idle()
+        assert not app.locked  # off is the default
+        app._on_auto_lock("After 5 minutes")
+        assert screen_lock.load_config()["auto_lock_min"] == 5
+        for idle, film, locks in ((299.0, False, False), (300.0, True, False), (300.0, False, True)):
+            now.update(idle=idle, film=film)
+            app._look_for_idle()
+            assert app.locked is locks
+
+    def test_a_failing_hook_shows_one_error_and_not_one_every_5_seconds(self, app, monkeypatch):
+        shown = []
+        monkeypatch.setattr(app, "_install_hook", lambda: shown.append(1))
+        monkeypatch.setattr(screen_lock.desktop_input, "idle_seconds", lambda: 9999.0)
+        monkeypatch.setattr(screen_lock.desktop_input, "is_full_screen_busy", lambda: False)
+        app._on_auto_lock("After 1 minute")
+        for _ in range(4):
+            app._look_for_idle()
+        assert len(shown) == 1 and not app.locked
+
+    def test_a_damaged_setting_means_off(self, app):
+        app._config["auto_lock_min"] = "soon"
+        assert app._auto_lock_minutes() == 0
