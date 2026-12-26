@@ -6,13 +6,17 @@ Covers:
     * load_profiles / save_profiles / load_journal / save_journal:
       missing-file, happy roundtrip, corrupt-JSON, and the journal cap.
 
-No Tk/CTk instantiation — only import-level side-effects are exercised.
+The last tests use the real window, transparent and off the screen.
 """
 
 from __future__ import annotations
 
+import itertools
 import json
+import math
+import random
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -186,3 +190,118 @@ def test_saved_weights_are_used(monkeypatch):
     app._use_weights("Standard (45/45/5/5)")
     assert [o["weight"] for o in app.outcomes] == [10, 20, 30, 40]
     assert dd.DEFAULT_OUTCOMES[0]["weight"] == 45
+
+
+# ── Own options, best of 3, idle glow ────────────────────────────────
+
+def labels(outcomes):
+    return [o["label"] for o in outcomes]
+
+
+def test_options_are_split_cleaned_and_never_counted_twice():
+    found = dd.parse_options(" pizza ,sushi;  Pizza\nice   cream,, ")
+    assert labels(found) == ["pizza", "sushi", "ice cream"]
+    assert {o["weight"] for o in found} == {1}
+    assert labels(dd.parse_options("")) == []
+    assert len(dd.parse_options(",".join(map(str, range(30))))) == 30  # more options than colours
+    assert len(dd.parse_options("x" * 300)[0]["label"]) == 40
+
+
+def test_a_series_ends_when_one_side_has_two():
+    series = dd.Series(2)
+    assert [series.add(roll) for roll in ("YES", "NO", "DEFINITELY YES")] == [False, False, True]
+    assert series.score == {"YES": 2, "NO": 1}  # a DEFINITELY YES counts as a YES
+    assert series.result() == "Won 2 to 1"
+    single = dd.Series(1)
+    assert single.add("DEFINITELY NO") and single.result() == ""
+
+
+@pytest.mark.parametrize("weights", [[45, 45, 5, 5], [55, 25, 15, 5], [35, 55, 5, 5]])
+def test_the_chance_of_best_of_3_matches_counting_every_case(weights):
+    outcomes = [dict(o, weight=weight) for o, weight in zip(dd.DEFAULT_OUTCOMES, weights)]
+    wins = 0.0
+    for rolls in itertools.product(outcomes, repeat=3):
+        yes = sum(dd.side_of(o["label"]) == "YES" for o in rolls)
+        wins += math.prod(o["weight"] / 100 for o in rolls) * (yes >= 2)
+    assert dd.chance("YES", outcomes, 2) == pytest.approx(wins)
+    assert dd.chance("YES", outcomes, 1) == pytest.approx(weights[0] / 100)
+
+
+def test_the_chance_of_own_options_is_equal():
+    outcomes = dd.parse_options("a, b, c, d")
+    assert dd.chance("a", outcomes, 1) == dd.chance("a", outcomes, 2) == 0.25
+
+
+def test_the_window_state_survives_and_damage_gives_defaults(tmp_path, monkeypatch):
+    monkeypatch.setattr(dd, "STATE_PATH", str(tmp_path / "state.json"))
+    assert dd.load_state() == {"mode": dd.YES_NO, "options": "", "best_of_3": False, "sound": True}
+    state = {"mode": dd.OPTIONS, "options": "a, b", "best_of_3": True, "sound": False}
+    dd.save_state(state)
+    assert dd.load_state() == state
+    (tmp_path / "state.json").write_text('["not a dict"]')
+    assert dd.load_state()["mode"] == dd.YES_NO
+
+
+@pytest.fixture
+def app(tmp_path, monkeypatch):
+    """The real window, but transparent, off the screen, silent and with its own files."""
+    for name in ("STATE_PATH", "JOURNAL_PATH", "PROFILES_PATH"):
+        monkeypatch.setattr(dd, name, str(tmp_path / name))
+    monkeypatch.setattr(dd, "play_sound", lambda kind: None)
+    try:
+        root = dd.ctk.CTk()
+    except Exception as exc:  # noqa: BLE001 - no screen on this machine
+        pytest.skip(f"no window possible: {exc}")
+    root.overrideredirect(True)
+    root.attributes("-alpha", 0.0)
+    window = dd.App(root)
+    root.geometry("560x760-9000-9000")
+    root.update()
+    yield window
+    root.destroy()
+
+
+def until(app, is_true, seconds=8.0):
+    end = time.monotonic() + seconds
+    while not is_true() and time.monotonic() < end:
+        app.update()
+        time.sleep(0.005)
+    assert is_true()
+
+
+def test_rolling_in_both_modes_writes_one_entry_per_decision(app, monkeypatch):
+    rolls = iter(["YES", "NO", "DEFINITELY YES", "tea", "coffee", "coffee"])
+    choose = random.choice
+
+    def loaded_dice(outcomes):
+        wanted = next(rolls)
+        return [o for o in outcomes if o["label"] == wanted]
+
+    monkeypatch.setattr(dd, "build_pool", loaded_dice)
+    monkeypatch.setattr(dd.random, "choice", lambda pool: pool[0] if len(pool) == 1 else choose(pool))
+    app._best_of_3.set(True)
+    app._roll()
+    app._roll()  # a second click while it rolls does nothing
+    until(app, lambda: not app.rolling)
+    assert [(e["outcome"], e["rolls"]) for e in app.journal] == [("YES", ["YES", "NO", "DEFINITELY YES"])]
+    app._on_mode_change(dd.OPTIONS)
+    app._roll()
+    assert not app.rolling and len(app.journal) == 1  # nothing to choose from yet
+    app.question_entry.insert(0, "tea, coffee")
+    app._roll()
+    until(app, lambda: not app.rolling)
+    assert app.journal[-1]["outcome"] == "coffee" and app.journal[-1]["profile"] == dd.OPTIONS
+    assert dd.load_state()["options"] == "tea, coffee"
+    assert app.outcomes[0]["label"] == "YES"  # the profile weights stay untouched
+
+
+def test_the_glow_rests_when_nobody_uses_the_window(app, monkeypatch):
+    monkeypatch.setattr(app, "focus_displayof", lambda: app)
+    app._wake_glow()
+    app.update()
+    assert app._glow_running
+    app._glow_until = 0.0
+    until(app, lambda: not app._glow_running, 2)
+    app._wake_glow()
+    monkeypatch.setattr(app, "focus_displayof", lambda: None)  # another program is in front
+    until(app, lambda: not app._glow_running, 2)

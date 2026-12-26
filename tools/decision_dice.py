@@ -8,6 +8,8 @@ DECISION DICE PRO — Weighted RNG Decision Maker
 - 3D animated dice with specular highlights, beveled edges, ambient glow
 - Screen shake on dramatic outcomes
 - Persistent decision journal with streak detection
+- "My options": roll between your own words; "Best of 3": first to 2 wins
+- Space, Enter or a click on the dice rolls. The glow rests when nobody uses it.
 
 Dependencies:
   pip install customtkinter
@@ -22,15 +24,16 @@ import time
 import tkinter as tk
 import customtkinter as ctk
 from datetime import datetime
-from tkinter import messagebox
+from tkinter import messagebox, ttk
+from typing import Dict, List
 
 from tools._common import ui_theme as theme
-from tools._common.atomic_io import read_json
+from tools._common.atomic_io import atomic_write_json, read_json
 from tools._common.exceptions import narrow_excepts
 from tools._common.logging import get_logger
 
 TOOL_NAME = "Decision Dice"
-TOOL_DESCRIPTION = "Ask a yes or no question and roll. Keeps a journal of your decisions."
+TOOL_DESCRIPTION = "Roll yes or no, or between your own options. Keeps a journal of your decisions."
 log = get_logger(__name__)
 
 # ─── Paths ────────────────────────────────────────────────────────────────────
@@ -38,6 +41,7 @@ log = get_logger(__name__)
 _DIR = os.path.dirname(os.path.abspath(__file__))
 JOURNAL_PATH = os.path.join(_DIR, "decision_journal.json")
 PROFILES_PATH = os.path.join(_DIR, "dice_profiles.json")
+STATE_PATH = os.path.join(_DIR, "dice_state.json")  # mode, own options, best of 3, sound
 
 # ─── Sound (Windows, no deps) ────────────────────────────────────────────────
 
@@ -94,6 +98,16 @@ DEFAULT_PROFILES = {
     "Chaos (25/25/25/25)": [25, 25, 25, 25],
 }
 
+YES_NO, OPTIONS = "Yes or no", "My options"
+GLOW_REST_S = 15.0  # the glow stops this long after the last use
+
+# color, glow, accent: one set per option, used again from the start after the last
+_OPTION_COLORS = [
+    ("#3b82f6", "#60a5fa", "#1e3a8a"), ("#f97316", "#fb923c", "#7c2d12"), ("#22c55e", "#4ade80", "#166534"),
+    ("#ec4899", "#f472b6", "#831843"), ("#facc15", "#fde047", "#713f12"), ("#14b8a6", "#2dd4bf", "#134e4a"),
+    ("#a855f7", "#c084fc", "#581c87"), ("#ef4444", "#f87171", "#7f1d1d"),
+]
+
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
 def hex_to_rgb(h):
@@ -113,6 +127,76 @@ def build_pool(outcomes):
     for o in outcomes:
         pool.extend([o] * max(0, o["weight"]))
     return pool if pool else [outcomes[0]]
+
+
+def shorten(text: str, limit: int) -> str:
+    """Return *text*, cut with "…" when it is longer than *limit*."""
+    return text if len(text) <= limit else text[:max(1, limit - 1)].rstrip() + "…"
+
+
+def parse_options(text: str) -> List[dict]:
+    """Turn "pizza, sushi, burger" into outcomes with equal chances.
+
+    Commas, semicolons and line breaks separate the options. The same option
+    twice counts once, because it would get a double chance by accident.
+    """
+    outcomes: List[dict] = []
+    seen = set()
+    for part in text.replace(";", ",").replace("\n", ",").split(","):
+        label = shorten(" ".join(part.split()), 40)
+        if not label or label.casefold() in seen:
+            continue
+        seen.add(label.casefold())
+        color, glow, accent = _OPTION_COLORS[len(outcomes) % len(_OPTION_COLORS)]
+        outcomes.append({"label": label, "weight": 1, "color": color, "glow": glow, "accent": accent,
+                         "emoji": str(len(outcomes) + 1), "sound": "yes", "fx": "confetti"})
+    return outcomes
+
+
+def side_of(label: str) -> str:
+    """Return what a roll counts for: "DEFINITELY YES" is a YES."""
+    return label.removeprefix("DEFINITELY ")
+
+
+class Series:
+    """The rolls that lead to one decision. The first side with *needed* rolls wins."""
+
+    def __init__(self, needed: int) -> None:
+        self.needed = needed
+        self.rolls: List[str] = []
+        self.score: Dict[str, int] = {}
+
+    def add(self, label: str) -> bool:
+        """Count one roll. Returns True when there is a winner."""
+        self.rolls.append(label)
+        side = side_of(label)
+        self.score[side] = self.score.get(side, 0) + 1
+        return self.score[side] >= self.needed
+
+    def words(self) -> str:
+        """Return the score, for example "YES 1 · NO 1"."""
+        return " · ".join(f"{shorten(side, 14)} {count}" for side, count in self.score.items())
+
+    def result(self) -> str:
+        """Return the end of a series, for example "Won 2 to 1"."""
+        if self.needed == 1:
+            return ""
+        others = len(self.rolls) - self.needed
+        return self.words() if len(self.score) > 2 else f"Won {self.needed} to {others}"
+
+
+def chance(label: str, outcomes: List[dict], needed: int) -> float:
+    """Return how likely *label* is as the result of one decision, from 0 to 1."""
+    total = sum(max(0, o["weight"]) for o in outcomes)
+    if not total:
+        return 0.0
+    if needed == 1:
+        return sum(max(0, o["weight"]) for o in outcomes if o["label"] == label) / total
+    sides = {side_of(o["label"]) for o in outcomes}
+    if len(sides) > 2:
+        return 1 / len(sides)  # own options have equal chances, so the longer series changes nothing
+    p = sum(max(0, o["weight"]) for o in outcomes if side_of(o["label"]) == label) / total
+    return p * p * (3 - 2 * p)
 
 
 # ─── Profile persistence ─────────────────────────────────────────────────────
@@ -150,6 +234,28 @@ def save_journal(entries):
     """
     with open(JOURNAL_PATH, "w") as f:
         json.dump(entries[-500:], f, indent=2)
+
+
+# ─── What the window remembers ───────────────────────────────────────────────
+
+def load_state() -> dict:
+    """Return the saved mode, options and switches; defaults for what is missing."""
+    saved = read_json(STATE_PATH, default=None)
+    saved = saved if isinstance(saved, dict) else {}
+    return {
+        "mode": OPTIONS if saved.get("mode") == OPTIONS else YES_NO,
+        "options": str(saved.get("options") or ""),
+        "best_of_3": bool(saved.get("best_of_3", False)),
+        "sound": bool(saved.get("sound", True)),
+    }
+
+
+def save_state(state: dict) -> None:
+    """Keep the state for the next start. A failure must not stop the dice."""
+    try:
+        atomic_write_json(STATE_PATH, state)
+    except OSError as exc:
+        log.warning("could not save %s: %s", STATE_PATH, exc)
 
 
 # ─── 3D Dice Renderer ────────────────────────────────────────────────────────
@@ -451,9 +557,17 @@ class App(ctk.CTkFrame):
         super().__init__(parent)
         self.parent = parent
         parent.title("Decision Dice")
-        parent.geometry("560x740")
-        parent.minsize(460, 620)
+        parent.geometry("560x760")
+        parent.minsize(460, 640)
         parent.resizable(True, True)
+
+        state = load_state()
+        self.mode: str = state["mode"]
+        self._texts: Dict[str, str] = {YES_NO: "", OPTIONS: state["options"]}
+        self._best_of_3 = tk.BooleanVar(value=state["best_of_3"])
+        self.series = Series(1)
+        self._glow_until = 0.0
+        self._glow_running = False
 
         self.rolling = False
         self.roll_start = 0.0
@@ -474,13 +588,16 @@ class App(ctk.CTkFrame):
         if self.current_profile not in self.profiles:
             self.current_profile = next(iter(self.profiles))
         self._use_weights(self.current_profile)
-        self.sound_enabled = True
+        self.sound_enabled = state["sound"]
 
         self._build_ui()
         self.pack(fill="both", expand=True)
 
         self.after(50, self._initial_draw)
-        self.after(100, self._idle_glow_loop)
+        self.after(100, self._wake_glow)
+        parent.bind("<FocusIn>", lambda _e: self._wake_glow(), add="+")
+        parent.bind("<Return>", lambda _e: self._roll(), add="+")
+        parent.bind("<space>", self._on_space, add="+")
 
     def _initial_draw(self):
         self.canvas.update_idletasks()
@@ -490,14 +607,29 @@ class App(ctk.CTkFrame):
             self.dice.size = min(w, h) // 4.5
             self.dice.draw()
 
-    def _idle_glow_loop(self):
-        """Subtle ambient glow pulse when idle."""
+    def _wake_glow(self) -> None:
+        """Let the glow pulse again, for a while."""
+        self._glow_until = time.monotonic() + GLOW_REST_S
+        if not self._glow_running:
+            self._glow_running = True
+            self._idle_glow_loop()
+
+    def _idle_glow_loop(self) -> None:
+        """Pulse softly while the window is in use. No timer runs while it rests."""
         if not self.rolling:
+            if time.monotonic() > self._glow_until or self.focus_displayof() is None:
+                self._glow_running = False
+                return
             self.idle_glow_phase += 0.04
             pulse = (math.sin(self.idle_glow_phase) + 1) / 2  # 0..1
             self.dice.glow_pulse = 0.2 + pulse * 0.3
             self.dice.draw()
         self.after(50, self._idle_glow_loop)
+
+    def _on_space(self, event) -> None:
+        """Roll, unless the space belongs to a text or presses a focused button."""
+        if event.widget.winfo_class() not in ("Entry", "Text"):
+            self._roll()
 
     # ─── UI Build ─────────────────────────────────────────────────────────────
 
@@ -531,11 +663,12 @@ class App(ctk.CTkFrame):
         )
         self.sound_btn.pack(side="left", padx=2)
 
-        ctk.CTkButton(
+        self.weights_btn = ctk.CTkButton(
             btn_frame, text="⚙", width=32, height=28, corner_radius=6,
             fg_color=theme.SURFACE, hover_color=theme.CONTROL_HOVER,
             command=self._open_profile_editor, font=("Segoe UI", 13)
-        ).pack(side="left", padx=2)
+        )
+        self.weights_btn.pack(side="left", padx=2)
 
         ctk.CTkButton(
             btn_frame, text="📖", width=32, height=28, corner_radius=6,
@@ -543,21 +676,23 @@ class App(ctk.CTkFrame):
             command=self._open_journal, font=("Segoe UI", 13)
         ).pack(side="left", padx=2)
 
-        # ─── Question input ───
+        # ─── Mode and question, or own options ───
         q_frame = ctk.CTkFrame(self, fg_color="transparent")
         q_frame.pack(fill="x", padx=20, pady=(10, 4))
 
-        ctk.CTkLabel(q_frame, text="YOUR QUESTION", font=("Segoe UI", 12, "bold"),
-                     text_color=theme.TEXT_FAINT).pack(anchor="w")
+        mode_row = ctk.CTkFrame(q_frame, fg_color="transparent")
+        mode_row.pack(fill="x")
+        self.mode_switch = ctk.CTkSegmentedButton(mode_row, values=[YES_NO, OPTIONS], height=28,
+                                                  command=self._on_mode_change)
+        self.mode_switch.pack(side="left")
+        self.best_box = ctk.CTkCheckBox(mode_row, text="", variable=self._best_of_3,
+                                        checkbox_width=20, checkbox_height=20, command=self._remember)
+        self.best_box.pack(side="right")
 
-        self.question_var = tk.StringVar(value="")
-        self.question_entry = ctk.CTkEntry(
-            q_frame, textvariable=self.question_var, height=38,
-            font=("Segoe UI", 13), placeholder_text="Type your question here...",
-            corner_radius=10
-        )
-        self.question_entry.pack(fill="x", pady=(4, 0))
-        self.question_entry.bind("<Return>", lambda _e: self._roll())
+        # No textvariable: customtkinter shows no placeholder with one.
+        self.question_entry = ctk.CTkEntry(q_frame, height=38, font=("Segoe UI", 13), corner_radius=10)
+        self.question_entry.pack(fill="x", pady=(8, 0))
+        self.question_entry.bind("<KeyRelease>", lambda _e: self._on_typing())
 
         # ─── Canvas (dice area) ───
         self.canvas_frame = ctk.CTkFrame(self, fg_color=theme.INSET, corner_radius=16)
@@ -608,7 +743,52 @@ class App(ctk.CTkFrame):
         self.history_frame.pack(fill="x", pady=(2, 0))
 
         self.canvas.bind("<Configure>", self._on_canvas_resize)
+        self.canvas.bind("<Button-1>", lambda _e: self._roll())
+        self.canvas.configure(cursor="hand2")
+        self.sound_btn.configure(text="🔊" if self.sound_enabled else "🔇")
+        self._show_mode()
         self._update_history()
+
+    # ─── Mode ─────────────────────────────────────────────────────────────────
+
+    def _active(self) -> List[dict]:
+        """Return the outcomes that the next roll chooses from."""
+        return parse_options(self.question_entry.get()) if self.mode == OPTIONS else self.outcomes
+
+    def _on_mode_change(self, mode: str) -> None:
+        if self.rolling:
+            self.mode_switch.set(self.mode)
+            return
+        self._texts[self.mode] = self.question_entry.get()
+        self.mode = mode
+        self._show_mode()
+        self._remember()
+
+    def _show_mode(self) -> None:
+        """Make the row, the entry and the bar fit the mode."""
+        is_options = self.mode == OPTIONS
+        self.mode_switch.set(self.mode)
+        self.best_box.configure(text="First to 2 wins" if is_options else "Best of 3")
+        for widget in (self.profile_menu, self.weights_btn):
+            widget.configure(state="disabled" if is_options else "normal")
+        entry = self.question_entry
+        entry.delete(0, "end")
+        entry.configure(placeholder_text="Your options, for example: pizza, sushi, burger" if is_options
+                        else "Your question (or leave it empty)")
+        if self._texts[self.mode]:
+            entry.insert(0, self._texts[self.mode])
+        self._draw_prob_bar()
+
+    def _on_typing(self) -> None:
+        self._wake_glow()
+        if self.mode == OPTIONS:
+            self._draw_prob_bar()
+
+    def _remember(self) -> None:
+        """Save the mode, the options and the switches."""
+        self._texts[self.mode] = self.question_entry.get()
+        save_state({"mode": self.mode, "options": self._texts[OPTIONS],
+                    "best_of_3": bool(self._best_of_3.get()), "sound": self.sound_enabled})
 
     # ─── Probability bar ──────────────────────────────────────────────────────
 
@@ -622,19 +802,21 @@ class App(ctk.CTkFrame):
             self.after(200, self._draw_prob_bar)
             return
 
-        total = sum(o["weight"] for o in self.outcomes)
+        outcomes = self._active()
+        total = sum(o["weight"] for o in outcomes)
         if total == 0:
             return
         x = 0
-        for o in self.outcomes:
+        for o in outcomes:
             seg_w = (o["weight"] / total) * w
             if seg_w < 1:
                 continue
             c.create_rectangle(x, 2, x + seg_w, h - 2,
                                fill=o["accent"], outline="", tags="bar")
             if seg_w > 30:
+                words = shorten(o["label"], int(seg_w / 7)) if self.mode == OPTIONS else f'{o["weight"]}%'
                 c.create_text(x + seg_w / 2, h / 2,
-                              text=f'{o["weight"]}%', font=("Segoe UI", 8, "bold"),
+                              text=words, font=("Segoe UI", 8, "bold"),
                               fill=o["color"], tags="bar")
             x += seg_w
 
@@ -654,6 +836,7 @@ class App(ctk.CTkFrame):
     def _toggle_sound(self):
         self.sound_enabled = not self.sound_enabled
         self.sound_btn.configure(text="🔊" if self.sound_enabled else "🔇")
+        self._remember()
 
     def _open_profile_editor(self):
         win = ctk.CTkToplevel(self.parent)
@@ -764,42 +947,33 @@ class App(ctk.CTkFrame):
         if total > 0:
             counts = {}
             for e in self.journal:
-                lbl = e.get("outcome", "?")
+                lbl = OPTIONS if e.get("profile") == OPTIONS else e.get("outcome", "?")
                 counts[lbl] = counts.get(lbl, 0) + 1
             stats = " · ".join(f'{k}: {v}' for k, v in sorted(counts.items()))
             ctk.CTkLabel(win, text=f"{total} decisions — {stats}",
                          font=("Segoe UI", 12), text_color=theme.TEXT_FAINT).pack(pady=(0, 8))
 
-        # Scrollable list
-        scroll = ctk.CTkScrollableFrame(win)
-        scroll.pack(fill="both", expand=True, padx=16, pady=(0, 8))
-
-        for entry in reversed(self.journal[-100:]):
-            row = ctk.CTkFrame(scroll, fg_color=theme.INSET, corner_radius=8)
-            row.pack(fill="x", pady=2)
-
-            outcome_label = entry.get("outcome", "?")
-            # Find matching outcome for color
-            oc = None
-            for o in DEFAULT_OUTCOMES:
-                if o["label"] == outcome_label:
-                    oc = o
-                    break
-
-            color = oc["color"] if oc else theme.TEXT_FAINT
-            emoji = oc["emoji"] if oc else "?"
-
-            ctk.CTkLabel(row, text=f'  {emoji} {outcome_label}',
-                         font=("Segoe UI", 12, "bold"),
-                         text_color=color, width=160, anchor="w").pack(side="left", padx=4, pady=4)
-
-            q = entry.get("question", "—")
-            ctk.CTkLabel(row, text=q[:50], font=("Segoe UI", 12),
-                         text_color=theme.TEXT_MUTED, anchor="w").pack(side="left", fill="x", expand=True, padx=4)
-
-            ts = entry.get("time", "")
-            ctk.CTkLabel(row, text=ts[:16], font=("Segoe UI", 11),
-                         text_color=theme.TEXT_FAINT).pack(side="right", padx=8, pady=4)
+        # One table: a hundred rows of single widgets took 4 seconds to appear.
+        table = ctk.CTkFrame(win, fg_color="transparent")
+        table.pack(fill="both", expand=True, padx=16, pady=(0, 8))
+        theme.apply_dark_treeview_style(self)
+        tree = ttk.Treeview(table, columns=("result", "question", "time"), show="headings", height=5)
+        for column, title, width in (("result", "Result", 160), ("question", "Question or options", 200),
+                                     ("time", "When", 125)):
+            tree.heading(column, text=title, anchor="w")
+            tree.column(column, width=width, stretch=column == "question", anchor="w")
+        bar = ttk.Scrollbar(table, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True)
+        emojis = {}
+        for o in DEFAULT_OUTCOMES:
+            tree.tag_configure(o["label"], foreground=o["color"])
+            emojis[o["label"]] = o["emoji"]
+        for entry in reversed(self.journal):
+            label = str(entry.get("outcome", "?"))
+            tree.insert("", "end", tags=(label,), values=(
+                f"{emojis.get(label, '◆')}  {label}", entry.get("question", "—"), str(entry.get("time", ""))[:16]))
 
         # Clear button
         btn_row = ctk.CTkFrame(win, fg_color="transparent")
@@ -832,18 +1006,35 @@ class App(ctk.CTkFrame):
     # ─── Rolling ──────────────────────────────────────────────────────────────
 
     def _roll(self):
+        """Start one decision: a single roll, or a series until one side has two."""
         if self.rolling:
             return
+        self.rolled = self._active()
+        if len(self.rolled) < 2:
+            self.result_label.configure(text="Type at least two options", text_color=theme.WARN)
+            self.streak_label.configure(text="Put a comma between them, for example: pizza, sushi")
+            self.question_entry.focus_set()
+            return
+        self.series = Series(2 if self._best_of_3.get() else 1)
+        if self.series.needed > 1:
+            self.roll_duration = 0.7
+        else:  # a typed question deserves the drama, a quick yes or no does not
+            self.roll_duration = 2.0 if self.mode == YES_NO and self.question_entry.get().strip() else 1.0
+        if self.mode == OPTIONS:
+            self._remember()
+        self._wake_glow()
+        self._throw()
 
-        pool = build_pool(self.outcomes)
-        self.current_outcome = random.choice(pool)
+    def _throw(self) -> None:
+        """Choose the result of one roll and start its animation."""
+        self.current_outcome = random.choice(build_pool(self.rolled))
         self.rolling = True
         self.roll_start = time.time()
         self.particles.clear()
         self.lightning_bolts.clear()
 
         self.roll_btn.configure(state="disabled", fg_color="#1e3a5f", text="Rolling...")
-        self.result_label.configure(text="...", text_color=theme.TEXT_FAINT)
+        self.result_label.configure(text=self.series.words() or "...", text_color=theme.TEXT_FAINT)
         self.streak_label.configure(text="")
 
         if self.sound_enabled:
@@ -870,13 +1061,13 @@ class App(ctk.CTkFrame):
 
         # Show random faces during roll, lock to result in final phase
         if t < 0.8:
-            interim = random.choice(DEFAULT_OUTCOMES)
-            self.dice.set_result(interim["color"], interim["label"],
+            interim = random.choice(self.rolled)
+            self.dice.set_result(interim["color"], shorten(interim["label"], 16),
                                  interim["emoji"], interim["glow"])
             self.dice.glow_pulse = 0.1
         else:
             o = self.current_outcome
-            self.dice.set_result(o["color"], o["label"], o["emoji"], o["glow"])
+            self.dice.set_result(o["color"], shorten(o["label"], 16), o["emoji"], o["glow"])
             self.dice.glow_pulse = 0.3 + (t - 0.8) * 3  # ramp up glow
 
         # Wobble settling
@@ -893,18 +1084,27 @@ class App(ctk.CTkFrame):
             self._finish_roll()
 
     def _finish_roll(self):
-        self.rolling = False
+        """Show the result; in a series, roll again until one side has two."""
         o = self.current_outcome
+        is_decided = self.series.add(o["label"])
+        if is_decided and self.series.needed > 1:
+            o = next(x for x in self.rolled if x["label"] == side_of(o["label"]))
 
         # Snap to front-face
         self.dice.angle_x = 0.0
         self.dice.angle_y = 0.0
         self.dice.angle_z = 0.0
-        self.dice.set_result(o["color"], o["label"], o["emoji"], o["glow"])
+        self.dice.set_result(o["color"], shorten(o["label"], 16), o["emoji"], o["glow"])
         self.dice.glow_pulse = 0.8
         self.dice.draw()
+        if not is_decided:
+            self.result_label.configure(text=self.series.words(), text_color=theme.TEXT)
+            self.after(450, self._throw)
+            return
+        self.rolling = False
+        self._wake_glow()
 
-        self.result_label.configure(text=o["label"], text_color=o["color"])
+        self.result_label.configure(text=shorten(o["label"], 30), text_color=o["color"])
         self.roll_btn.configure(state="normal", fg_color="#3b82f6", text="🎲  ROLL")
 
         # Sound
@@ -935,13 +1135,15 @@ class App(ctk.CTkFrame):
         self._pulse_label(o["color"], 0)
 
         # Journal entry
-        q = self.question_var.get().strip() or "—"
+        q = self.question_entry.get().strip() or "—"
         entry = {
             "question": q,
             "outcome": o["label"],
             "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "profile": self.current_profile,
+            "profile": OPTIONS if self.mode == OPTIONS else self.current_profile,
         }
+        if self.series.needed > 1:
+            entry["rolls"] = self.series.rolls
         self.journal.append(entry)
         save_journal(self.journal)
 
@@ -1006,25 +1208,21 @@ class App(ctk.CTkFrame):
     # ─── Streak detection ─────────────────────────────────────────────────────
 
     def _check_streak(self, label):
+        """Show the score of a series, and a streak of three or more."""
+        score = self.series.result()
         streak = 0
+        last = self.journal[-1]
         for e in reversed(self.journal):
-            if e["outcome"] == label:
-                streak += 1
-            else:
+            # With other weights, options or rules, the chance below would be wrong.
+            if (e["outcome"], e.get("profile"), "rolls" in e) != (label, last.get("profile"), "rolls" in last):
                 break
+            streak += 1
         if streak >= 3:
-            total_w = 0
-            for o in self.outcomes:
-                if o["label"] == label:
-                    total_w = o["weight"]
-                    break
-            prob = (total_w / 100) ** streak * 100 if total_w > 0 else 0
-            self.streak_label.configure(
-                text=f"🔥 {streak}x {label} streak! ({prob:.1f}% chance)",
-                text_color="#ffa500"
-            )
+            prob = chance(label, self.rolled, self.series.needed) ** streak * 100
+            words = f"🔥 {streak}x {shorten(label, 20)} streak! ({prob:.1f}% chance)"
+            self.streak_label.configure(text=" · ".join(filter(None, [score, words])), text_color="#ffa500")
         else:
-            self.streak_label.configure(text="")
+            self.streak_label.configure(text=score, text_color=theme.TEXT_MUTED)
 
     # ─── Pulse label ──────────────────────────────────────────────────────────
 
@@ -1096,9 +1294,10 @@ class App(ctk.CTkFrame):
             chip = ctk.CTkFrame(self.history_frame, fg_color=o["accent"],
                                 corner_radius=6, height=28)
             chip.pack(side="left", padx=2, pady=2)
-            chip.pack_propagate(False)
 
-            q_short = entry["question"][:14] + ("…" if len(entry["question"]) > 14 else "")
+            # Without a question, or with own options, the result says more.
+            words = o["label"] if entry["question"] == "—" or o not in self.outcomes else entry["question"]
+            q_short = shorten(words, 14)
             lbl_text = f' {o["emoji"]} {q_short} '
             ctk.CTkLabel(chip, text=lbl_text, font=("Segoe UI", 11),
                          text_color=o["color"]).pack(padx=4, pady=2)
@@ -1131,7 +1330,6 @@ if __name__ == "__main__":
     theme.apply_app_theme()
     root = ctk.CTk()
     root.title("Decision Dice")
-    root.geometry("560x740")
     app = App(root)
     root.protocol("WM_DELETE_WINDOW", app.force_stop)
     root.mainloop()
