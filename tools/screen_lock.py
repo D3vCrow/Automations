@@ -966,10 +966,11 @@ class ScreenLockApp:
                            fill="#ffffff", tags="hud")
 
         # Clock — top right
-        canvas.create_text(sw - 20, 20, text="", anchor="ne",
+        canvas.create_text(sw - 20, 20, text="00:00:00", anchor="ne",
                            font=("Segoe UI", 32, "bold"),
                            fill="#ffffff", tags="hud_clock")
-        canvas.create_text(sw - 20, 60, text="", anchor="ne",
+        below = canvas.bbox("hud_clock")[3]  # the date starts where the clock ends, at any display scale
+        canvas.create_text(sw - 20, below, text="", anchor="ne",
                            font=("Segoe UI", 13),
                            fill="#888888", tags="hud_date")
 
