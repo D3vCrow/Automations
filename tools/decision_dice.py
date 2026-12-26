@@ -33,7 +33,8 @@ from tools._common.exceptions import narrow_excepts
 from tools._common.logging import get_logger
 
 TOOL_NAME = "Decision Dice"
-TOOL_DESCRIPTION = "Roll yes or no, or between your own options. Keeps a journal of your decisions."
+TOOL_DESCRIPTION = "Roll yes or no, or pick between your own options."
+TOOL_SEARCH_WORDS = "journal, decide, random"
 log = get_logger(__name__)
 
 # ─── Paths ────────────────────────────────────────────────────────────────────

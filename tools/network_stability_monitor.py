@@ -79,7 +79,8 @@ except ImportError:
     AnomalyFlags = None
 
 TOOL_NAME = "Network Stability Monitor Pro"
-TOOL_DESCRIPTION = "Records every internet drop, and shows the patterns: which hours, which kind."
+TOOL_DESCRIPTION = "Records every internet drop and shows the patterns."
+TOOL_SEARCH_WORDS = "network pattern analyzer, wi-fi, wifi, incidents, ping, latency"
 
 log = get_logger("network_stability_monitor")
 

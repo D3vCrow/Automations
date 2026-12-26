@@ -20,7 +20,8 @@ from tools._common import ui_theme as theme
 from tools._common.elevate import is_admin, restart_as_admin
 
 TOOL_NAME = "Security & Activity"
-TOOL_DESCRIPTION = "Checks this PC for risks. Shows logins, account changes, camera and microphone use."
+TOOL_DESCRIPTION = "Checks this PC for risks and shows who used it."
+TOOL_SEARCH_WORDS = "security audit, account activity monitor, logins, camera, microphone, spy, startup, ports"
 
 RISKS, ACTIVITY = "Risks", "Who used this PC"
 _PARTS: Dict[str, Callable[..., Any]] = {RISKS: security_audit.App, ACTIVITY: account_activity_monitor.App}

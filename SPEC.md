@@ -30,7 +30,8 @@ Automations/
 Every tool in `tools/` must expose:
 - `TOOL_NAME: str` — Display name in the launcher
 - `run_tool()` — Entry point (creates a CTkToplevel window)
-- `TOOL_DESCRIPTION: str` (optional) — Tooltip text
+- `TOOL_DESCRIPTION: str` (optional) — Text on the card, at most 62 letters (two lines)
+- `TOOL_SEARCH_WORDS: str` (optional) — Extra words the launcher's search finds the tool by
 - `TOOL_PART_OF: str` (optional) — File name of the tool that contains this one; the launcher then shows no card for it
 
 ### Launcher (Main.py)
